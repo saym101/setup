@@ -30,7 +30,11 @@ A full network-configuration submenu that never assumes `eth0` and never guesses
 Timezone and `chrony` (NTP) configuration share one submenu. Item 4 shows the time, timezone, configured `server`/`pool`/`peer` directives with options (`chronyd -p`, expanding `include`/`confdir`), `sourcedir` directories, and a separate list of current `chronyc sources`.
 
 ### 🔒 Hardened SSH
-* Generate RSA key pairs, convert to PPK (PuTTY), disable password auth and root password login.
+* Generate RSA key pairs and convert to PPK (PuTTY). Existing keys can be retained while correcting authentication settings without generating another pair.
+* Password and keyboard-interactive authentication are disabled only after confirming a separate successful key login. Root uses `PermitRootLogin prohibit-password`; `no` would also block root key authentication.
+* Managed settings live in `/etc/ssh/sshd_config.setup-key-auth`, explicitly included at the start of the main config before cloud-init/vendor drop-ins. Checks include `sshd -t`, global `sshd -T`, and the current root connection Match context; incompatible rules and MFA are not silently overwritten. Other Match contexts may have separate policies.
+* Authentication changes reload the service without recreating `ssh.socket`; failures restore the main config and previous managed policy. Custom service `-f`/`-o` arguments require manual review. Verify a new key login before closing the existing session.
+* Isolated authentication checks: `bash tests/ssh-auth.sh setup.sh`. These simulate the SSH service and do not verify login to a live server.
 * **SSH port change** goes through a full safety pipeline: validates the new port, checks nothing else is already listening on it, backs up `sshd_config`, test-loads the new config with `sshd -T`, only restarts SSH if that test passes, and automatically restores the backup on any failure. If UFW is active, it offers to open the new port before the change takes effect.
 * When `ssh.socket` is active, the script runs `daemon-reload` and recreates the socket and service; standalone `ssh.service` mode is preserved. Success requires an actual SSH listener verified with `ss`; on failure the script attempts configuration rollback and checks the restored port. Verify external access in a separate SSH session; provider firewall rules are not checked automatically.
 * Run isolated regression checks without touching real services: `bash tests/ssh-port.sh setup.sh`.
