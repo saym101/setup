@@ -673,6 +673,148 @@ location_menu() {
 # =========================================================
 # 06. НАСТРОЙКА SSH
 # =========================================================
+# Проверяем глобальные настройки и Match-контекст root текущего подключения.
+ssh_auth_effective() {
+    local scope="$1" client="127.0.0.1" client_port server="127.0.0.1" port="22"
+    local args=(-T -f "$sshconfigfile")
+    if [ "$scope" = "root" ]; then
+        if [ -n "${SSH_CONNECTION:-}" ]; then
+            read -r client client_port server port <<< "$SSH_CONNECTION"
+        fi
+        args+=(-C "user=root,host=$client,addr=$client,laddr=$server,lport=$port")
+    fi
+    sshd "${args[@]}"
+}
+
+# Не сообщаем об успехе при другом -f/-o в команде запуска службы.
+ssh_check_auth_service() {
+    local start environment options=""
+    start=$(systemctl show ssh.service -p ExecStart --value) || return 1
+    environment=$(systemctl show ssh.service -p Environment --value) || return 1
+    if [ -r /etc/default/ssh ]; then
+        options=$(awk '/^[[:space:]]*SSHD_OPTS[[:space:]]*=/ {print}' /etc/default/ssh)
+    fi
+    if printf '%s\n' "$start" "$environment" "$options" | grep -Eq '(^|[[:space:]="])-[fo]'; then
+        echo "${colors[r]}У ssh.service обнаружены параметры -f/-o. Сначала проверьте фактический конфиг и параметры запуска SSH; автоматическое изменение отменено.${colors[x]}"
+        return 1
+    fi
+}
+
+ssh_key_policy_matches() {
+    awk '
+        {value[$1]=$2}
+        END {
+            exit !(value["pubkeyauthentication"] == "yes" &&
+                   value["passwordauthentication"] == "no" &&
+                   value["kbdinteractiveauthentication"] == "no" &&
+                   value["permitemptypasswords"] == "no" &&
+                   (value["permitrootlogin"] == "prohibit-password" ||
+                    value["permitrootlogin"] == "without-password") &&
+                   (value["authenticationmethods"] == "any" ||
+                    value["authenticationmethods"] == "publickey"))
+        }
+    '
+}
+
+ssh_validate_key_policy() {
+    local scope effective
+    for scope in global root; do
+        if ! effective=$(ssh_auth_effective "$scope") ||
+            ! printf '%s\n' "$effective" | ssh_key_policy_matches; then
+            echo "${colors[r]}Итоговые настройки SSH ($scope) не соответствуют входу по ключу. Проверьте Include, Match и AuthenticationMethods.${colors[x]}"
+            return 1
+        fi
+    done
+}
+
+# Для смены аутентификации достаточно reload: порт и ssh.socket не меняются.
+ssh_reload_auth_config() {
+    if systemctl is-active --quiet ssh.service; then
+        systemctl reload ssh.service
+    else
+        systemctl start ssh.service
+    fi
+}
+
+ssh_restore_auth_config() {
+    local main_backup="$1" policy_backup="$2" policy_file="${sshconfigfile}.setup-key-auth"
+    local result=0
+    restore_file "$sshconfigfile" "$main_backup" || result=1
+    if [ -n "$policy_backup" ]; then
+        restore_file "$policy_file" "$policy_backup" || result=1
+    else
+        rm -f "$policy_file" || result=1
+    fi
+    return "$result"
+}
+
+ssh_enable_key_only() {
+    local policy_file="${sshconfigfile}.setup-key-auth" main_backup policy_backup="" tmp
+    if [ ! -s "$authorizedfile" ] || ! ssh-keygen -l -f "$authorizedfile" >/dev/null 2>&1; then
+        echo "${colors[r]}В $authorizedfile нет распознаваемого публичного ключа. Парольный вход не изменён.${colors[x]}"
+        return 1
+    fi
+    ssh_check_auth_service || return 1
+    echo "${colors[y]}Откройте отдельное подключение root именно с нужным ключом, без парольной аутентификации.${colors[x]}"
+    if ! confirm "Вход по ключу проверен? Отключить парольную и keyboard-interactive аутентификацию?" "n"; then
+        echo "${colors[c]}Ключи сохранены. Настройки аутентификации не изменены.${colors[x]}"
+        return 0
+    fi
+    sshd -t -f "$sshconfigfile" || return 1
+    main_backup=$(backup_file "$sshconfigfile") || return 1
+    if [ -e "$policy_file" ]; then
+        policy_backup=$(backup_file "$policy_file") || return 1
+    fi
+    tmp=$(mktemp) || return 1
+    if ! cat > "$tmp" <<'SSH_KEY_POLICY'
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin prohibit-password
+SSH_KEY_POLICY
+    then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! mv "$tmp" "$policy_file"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    tmp=$(mktemp) || { ssh_restore_auth_config "$main_backup" "$policy_backup"; return 1; }
+    # Include идёт первым: ранние vendor/cloud-init drop-in больше не побеждают.
+    if ! {
+        printf 'Include "%s"\n' "$policy_file"
+        awk -v path="$policy_file" '
+            tolower($1) == "include" && ($2 == path || $2 == "\"" path "\"") {next}
+            {print}
+        ' "$sshconfigfile"
+    } > "$tmp" || ! mv "$tmp" "$sshconfigfile"; then
+        rm -f "$tmp"
+        ssh_restore_auth_config "$main_backup" "$policy_backup"
+        return 1
+    fi
+    if ! sshd -t -f "$sshconfigfile" || ! ssh_validate_key_policy; then
+        if ! ssh_restore_auth_config "$main_backup" "$policy_backup"; then
+            echo "${colors[r]}Ошибка восстановления конфигурации. Бэкап: $main_backup${colors[x]}"
+        fi
+        echo "${colors[r]}Настройки не применены. Reload SSH не выполнялся.${colors[x]}"
+        return 1
+    fi
+    if ! ssh_reload_auth_config || ! ssh_validate_key_policy; then
+        echo "${colors[r]}Не удалось применить настройки SSH. Восстанавливаем конфигурацию.${colors[x]}"
+        if ! ssh_restore_auth_config "$main_backup" "$policy_backup" ||
+            ! sshd -t -f "$sshconfigfile" || ! ssh_reload_auth_config; then
+            echo "${colors[r]}Не удалось подтвердить восстановление. Не закрывайте текущую сессию. Бэкап: $main_backup${colors[x]}"
+        fi
+        return 1
+    fi
+    echo "${colors[g]}Глобальные настройки SSH и текущий Match-контекст root проверены: publickey=yes, password=no, keyboard-interactive=no, root=prohibit-password.${colors[x]}"
+    echo "${colors[y]}Проверьте ещё одно новое подключение с ключом до закрытия текущей сессии. Другие Match-контексты могут иметь собственные правила.${colors[x]}"
+    echo "${colors[c]}Бэкап: $main_backup; настройки: $policy_file${colors[x]}"
+}
+
+
 setup_ssh_keys() {
     echo "${colors[g]}Настройка доступа через SSH-ключи.${colors[x]}"
     if [ -f "$authorizedfile" ]; then
@@ -685,8 +827,10 @@ setup_ssh_keys() {
                 break
             fi
         done
-        directory="$HOME/.ssh"
-        mkdir -p "$directory"
+        directory="/root/.ssh"
+        mkdir -p "$directory" || return 1
+        chmod 700 "$directory" || return 1
+        chown root:root "$directory" || return 1
         key_path="$directory/$currhostname-$DATE"
 
         # Генерация ключа — только один раз, результат проверяем по коду возврата
@@ -713,24 +857,18 @@ setup_ssh_keys() {
 
         if [ -f "$key_path.pub" ]; then
             if ! grep -qF "$(cat "$key_path.pub")" "$authorizedfile" 2>/dev/null; then
-                cat "$key_path.pub" >> "$authorizedfile"
+                printf '\n' >> "$authorizedfile" || return 1
+                cat "$key_path.pub" >> "$authorizedfile" || return 1
                 echo "${colors[y]}Ключ добавлен в authorized_keys.${colors[x]}"
             else
                 echo "${colors[c]}Этот ключ уже есть в списке. Пропускаем.${colors[x]}"
             fi
-            chmod 600 "$authorizedfile"
+            chmod 600 "$authorizedfile" || return 1
+            chown root:root "$authorizedfile" || return 1
         fi
 
-        if [ -f /etc/ssh/sshd_config ]; then
-            cp /etc/ssh/sshd_config "/etc/ssh/sshd_config.backup_$(date +%F_%H-%M-%S)"
-        fi
-        sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' "$sshconfigfile"
-        sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' "$sshconfigfile"
-        sed -i 's/^#*PermitEmptyPasswords.*/PermitEmptyPasswords no/' "$sshconfigfile"
-        sed -i 's/^#*PubkeyAuthentication.*/PubkeyAuthentication yes/' "$sshconfigfile"
-        systemctl restart ssh
-        echo "${colors[y]}Вход по паролю для root отключен. SSH перезапущен.${colors[x]}"
     fi
+    ssh_enable_key_only
 }
 
 # Socket activation требует пересоздать слушатель, а не только reload sshd.
