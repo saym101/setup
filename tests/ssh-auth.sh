@@ -170,6 +170,35 @@ grep -q '^start ssh.service$' "$fixture_root/service_calls"
 echo 'PASS: console setup can start an inactive service'
 
 reset_case reuse_key
-setup_ssh_keys > "$fixture_root/output"
+pause_menu() { :; }
+setup_ssh_keys <<< $'2\n0\n' > "$fixture_root/output"
 ssh_validate_key_policy
 echo 'PASS: an existing key can be kept while correcting the authentication policy'
+
+# Возврат к паролю меняет только политику аутентификации, ключи остаются.
+reset_case success
+SSH_CONNECTION="192.0.2.5 45000 192.0.2.10 2222"
+cp "$authorizedfile" "$fixture_root/keys_before_password"
+ssh_enable_key_only > "$fixture_root/output"
+ssh_apply_auth_policy password > "$fixture_root/output"
+ssh_validate_auth_policy password
+cmp "$authorizedfile" "$fixture_root/keys_before_password"
+grep -q '^AuthenticationMethods any$' "${sshconfigfile}.setup-key-auth"
+echo 'PASS: password mode permits password and retains keys'
+
+reset_case success
+ssh_enable_key_only > "$fixture_root/output"
+cp "$sshconfigfile" "$fixture_root/key_main"
+cp "${sshconfigfile}.setup-key-auth" "$fixture_root/key_policy"
+scenario=reload_failure
+if ssh_apply_auth_policy password > "$fixture_root/output"; then exit 1; fi
+cmp "$sshconfigfile" "$fixture_root/key_main"
+cmp "${sshconfigfile}.setup-key-auth" "$fixture_root/key_policy"
+ssh_validate_key_policy
+echo 'PASS: failed password-mode reload restores the key-only policy'
+
+reset_case mfa
+if ssh_apply_auth_policy password > "$fixture_root/output"; then exit 1; fi
+cmp "$sshconfigfile" "$fixture_root/original"
+[ ! -s "$fixture_root/service_calls" ]
+echo 'PASS: password mode does not silently disable MFA'

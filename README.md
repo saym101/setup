@@ -30,11 +30,29 @@ A full network-configuration submenu that never assumes `eth0` and never guesses
 Timezone and `chrony` (NTP) configuration share one submenu. Item 4 shows the time, timezone, configured `server`/`pool`/`peer` directives with options (`chronyd -p`, expanding `include`/`confdir`), `sourcedir` directories, and a separate list of current `chronyc sources`.
 
 ### 🔒 Hardened SSH
-* Generate RSA key pairs and convert to PPK (PuTTY). Existing keys can be retained while correcting authentication settings without generating another pair.
-* Password and keyboard-interactive authentication are disabled only after confirming a separate successful key login. Root uses `PermitRootLogin prohibit-password`; `no` would also block root key authentication.
-* Managed settings live in `/etc/ssh/sshd_config.setup-key-auth`, explicitly included at the start of the main config before cloud-init/vendor drop-ins. Checks include `sshd -t`, global `sshd -T`, and the current root connection Match context; incompatible rules and MFA are not silently overwritten. Other Match contexts may have separate policies.
-* Authentication changes reload the service without recreating `ssh.socket`; failures restore the main config and previous managed policy. Custom service `-f`/`-o` arguments require manual review. Verify a new key login before closing the existing session.
-* Isolated authentication checks: `bash tests/ssh-auth.sh setup.sh`. These simulate the SSH service and do not verify login to a live server.
+
+Main menu item 5 manages root SSH access:
+
+| Item | Action |
+|---|---|
+| 1 | Generate a new RSA pair (4096 bits), authorize it and prepare PPK when available |
+| 2 | Verify/repair existing key authentication without generating another pair |
+| 3 | List authorized key fingerprints/comments and revoke a selected key |
+| 4 | Enable root password login while retaining all keys |
+| 5 | Use your own pair by pasting one complete OpenSSH public-key line |
+| 0 | Back |
+
+* Paste the complete `.pub` line or PuTTYgen OpenSSH public-key text: `ssh-rsa AAAA... comment`, `ssh-ed25519 AAAA...`, etc., **without abbreviating it**. Private keys, PEM and PPK inputs are rejected; your private key stays on your computer.
+* Imports are validated by `ssh-keygen`. SHA256 fingerprint deduplication prevents a different comment from adding the same key again and preserves existing restrictions.
+* Each new pair has a separate `/root/.ssh/<hostname>-<timestamp>-<suffix>/id_rsa` path. Generating twice within one second never overwrites old files or revokes earlier keys.
+* Private content is displayed only directly on the interactive terminal, bypassing `--log`/redirection. Without a terminal, SFTP download paths are shown. After copying, only the new pair's private files can be removed from the server; its public key remains authorized.
+* The menu manages `/root/.ssh/authorized_keys`. Each existing-list update creates a unique `authorized_keys.bak_<timestamp>_<suffix>` and prints its path. Revocation removes every entry for the selected key, including duplicates, while preserving other keys and comments. Key-pair files are not deleted. CAs/AuthorizedKeysCommand and other authorization sources are outside this menu's scope.
+* The last key cannot be revoked with password login disabled. First enable it with item 4, verify a **separate new root password login**, then confirm revocation. Set an unlocked root password with `passwd root` first if necessary.
+* To rotate a key, generate/import the replacement, verify a new login with it, and only then revoke the old key. The old key remains usable until revoked; reimport its public part to restore access.
+* Password authentication is disabled only after confirming a separate key login. Key mode uses `PermitRootLogin prohibit-password` and `AuthenticationMethods publickey`, disabling passwords/keyboard-interactive. Item 4 enables passwords plus keys (`AuthenticationMethods any`) while retaining keyboard-interactive disabled. MFA is not automatically downgraded.
+* Managed policy is `/etc/ssh/sshd_config.setup-key-auth`, included first. Checks cover `sshd -t`, global settings and the current root Match context; other contexts may differ. Applying policy reloads the service without recreating `ssh.socket`, with configuration rollback on failure. Custom `-f`/`-o` arguments require manual review.
+* Checks: `bash tests/ssh-auth.sh setup.sh` and `bash tests/ssh-keys.sh setup.sh`. Real temporary RSA/Ed25519 keys are used; the SSH service is simulated. Always verify a new connection before closing the working session.
+
 * **SSH port change** goes through a full safety pipeline: validates the new port, checks nothing else is already listening on it, backs up `sshd_config`, test-loads the new config with `sshd -T`, only restarts SSH if that test passes, and automatically restores the backup on any failure. If UFW is active, it offers to open the new port before the change takes effect.
 * When `ssh.socket` is active, the script runs `daemon-reload` and recreates the socket and service; standalone `ssh.service` mode is preserved. Success requires an actual SSH listener verified with `ss`; on failure the script attempts configuration rollback and checks the restored port. Verify external access in a separate SSH session; provider firewall rules are not checked automatically.
 * Run isolated regression checks without touching real services: `bash tests/ssh-port.sh setup.sh`.

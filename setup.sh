@@ -700,32 +700,46 @@ ssh_check_auth_service() {
     fi
 }
 
-ssh_key_policy_matches() {
-    awk '
+ssh_auth_policy_matches() {
+    awk -v mode="$1" '
         {value[$1]=$2}
         END {
-            exit !(value["pubkeyauthentication"] == "yes" &&
-                   value["passwordauthentication"] == "no" &&
-                   value["kbdinteractiveauthentication"] == "no" &&
-                   value["permitemptypasswords"] == "no" &&
-                   (value["permitrootlogin"] == "prohibit-password" ||
-                    value["permitrootlogin"] == "without-password") &&
-                   (value["authenticationmethods"] == "any" ||
-                    value["authenticationmethods"] == "publickey"))
+            common=(value["pubkeyauthentication"] == "yes" &&
+                    value["kbdinteractiveauthentication"] == "no" &&
+                    value["permitemptypasswords"] == "no")
+            key=(value["passwordauthentication"] == "no" &&
+                 (value["permitrootlogin"] == "prohibit-password" ||
+                  value["permitrootlogin"] == "without-password") &&
+                 (value["authenticationmethods"] == "any" ||
+                  value["authenticationmethods"] == "publickey"))
+            password=(value["passwordauthentication"] == "yes" &&
+                      value["permitrootlogin"] == "yes" &&
+                      value["authenticationmethods"] == "any")
+            exit !(common && ((mode == "key" && key) || (mode == "password" && password)))
         }
     '
 }
 
-ssh_validate_key_policy() {
-    local scope effective
+ssh_key_policy_matches() {
+    ssh_auth_policy_matches key
+}
+
+
+ssh_validate_auth_policy() {
+    local mode="$1" scope effective
     for scope in global root; do
         if ! effective=$(ssh_auth_effective "$scope") ||
-            ! printf '%s\n' "$effective" | ssh_key_policy_matches; then
-            echo "${colors[r]}Итоговые настройки SSH ($scope) не соответствуют входу по ключу. Проверьте Include, Match и AuthenticationMethods.${colors[x]}"
+            ! printf '%s\n' "$effective" | ssh_auth_policy_matches "$mode"; then
+            echo "${colors[r]}Настройки SSH ($scope) не соответствуют режиму $mode. Проверьте Include, Match и AuthenticationMethods.${colors[x]}"
             return 1
         fi
     done
 }
+
+ssh_validate_key_policy() {
+    ssh_validate_auth_policy key
+}
+
 
 # Для смены аутентификации достаточно reload: порт и ssh.socket не меняются.
 ssh_reload_auth_config() {
@@ -748,32 +762,32 @@ ssh_restore_auth_config() {
     return "$result"
 }
 
-ssh_enable_key_only() {
-    local policy_file="${sshconfigfile}.setup-key-auth" main_backup policy_backup="" tmp
-    if [ ! -s "$authorizedfile" ] || ! ssh-keygen -l -f "$authorizedfile" >/dev/null 2>&1; then
-        echo "${colors[r]}В $authorizedfile нет распознаваемого публичного ключа. Парольный вход не изменён.${colors[x]}"
-        return 1
-    fi
+ssh_apply_auth_policy() {
+    local mode="$1" policy_file="${sshconfigfile}.setup-key-auth" main_backup policy_backup="" tmp scope effective
+    case "$mode" in key|password) ;; *) return 1 ;; esac
     ssh_check_auth_service || return 1
-    echo "${colors[y]}Откройте отдельное подключение root именно с нужным ключом, без парольной аутентификации.${colors[x]}"
-    if ! confirm "Вход по ключу проверен? Отключить парольную и keyboard-interactive аутентификацию?" "n"; then
-        echo "${colors[c]}Ключи сохранены. Настройки аутентификации не изменены.${colors[x]}"
-        return 0
-    fi
+    # Не превращаем многофакторную аутентификацию в однофакторную молча.
+    for scope in global root; do
+        effective=$(ssh_auth_effective "$scope") || return 1
+        if printf '%s\n' "$effective" | grep -Eq '^authenticationmethods[[:space:]].*,'; then
+            echo "${colors[r]}Для SSH ($scope) настроена MFA. Автоматическое изменение отменено.${colors[x]}"
+            return 1
+        fi
+    done
     sshd -t -f "$sshconfigfile" || return 1
     main_backup=$(backup_file "$sshconfigfile") || return 1
     if [ -e "$policy_file" ]; then
         policy_backup=$(backup_file "$policy_file") || return 1
     fi
     tmp=$(mktemp) || return 1
-    if ! cat > "$tmp" <<'SSH_KEY_POLICY'
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitEmptyPasswords no
-PermitRootLogin prohibit-password
-SSH_KEY_POLICY
-    then
+    if ! {
+        printf 'PubkeyAuthentication yes\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\n'
+        if [ "$mode" = "key" ]; then
+            printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\nAuthenticationMethods publickey\n'
+        else
+            printf 'PasswordAuthentication yes\nPermitRootLogin yes\nAuthenticationMethods any\n'
+        fi
+    } > "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
@@ -794,14 +808,14 @@ SSH_KEY_POLICY
         ssh_restore_auth_config "$main_backup" "$policy_backup"
         return 1
     fi
-    if ! sshd -t -f "$sshconfigfile" || ! ssh_validate_key_policy; then
+    if ! sshd -t -f "$sshconfigfile" || ! ssh_validate_auth_policy "$mode"; then
         if ! ssh_restore_auth_config "$main_backup" "$policy_backup"; then
             echo "${colors[r]}Ошибка восстановления конфигурации. Бэкап: $main_backup${colors[x]}"
         fi
         echo "${colors[r]}Настройки не применены. Reload SSH не выполнялся.${colors[x]}"
         return 1
     fi
-    if ! ssh_reload_auth_config || ! ssh_validate_key_policy; then
+    if ! ssh_reload_auth_config || ! ssh_validate_auth_policy "$mode"; then
         echo "${colors[r]}Не удалось применить настройки SSH. Восстанавливаем конфигурацию.${colors[x]}"
         if ! ssh_restore_auth_config "$main_backup" "$policy_backup" ||
             ! sshd -t -f "$sshconfigfile" || ! ssh_reload_auth_config; then
@@ -809,67 +823,264 @@ SSH_KEY_POLICY
         fi
         return 1
     fi
-    echo "${colors[g]}Глобальные настройки SSH и текущий Match-контекст root проверены: publickey=yes, password=no, keyboard-interactive=no, root=prohibit-password.${colors[x]}"
-    echo "${colors[y]}Проверьте ещё одно новое подключение с ключом до закрытия текущей сессии. Другие Match-контексты могут иметь собственные правила.${colors[x]}"
+    if [ "$mode" = "key" ]; then
+        echo "${colors[g]}Настройки SSH проверены: вход по ключу, пароль отключён, root=prohibit-password.${colors[x]}"
+    else
+        echo "${colors[g]}Настройки SSH разрешают root вход по паролю и ключам. Ключи сохранены.${colors[x]}"
+    fi
+    echo "${colors[y]}Проверьте новое подключение до закрытия текущей сессии. Проверены глобальные настройки и текущий Match-контекст root; другие контексты могут иметь отдельные правила.${colors[x]}"
     echo "${colors[c]}Бэкап: $main_backup; настройки: $policy_file${colors[x]}"
 }
 
 
-setup_ssh_keys() {
-    echo "${colors[g]}Настройка доступа через SSH-ключи.${colors[x]}"
-    if [ -f "$authorizedfile" ]; then
-        echo "${colors[y]}Найден файл публичного ключа: $authorizedfile ${colors[x]}"
+ssh_enable_key_only() {
+    if [ ! -s "$authorizedfile" ] || ! ssh-keygen -l -f "$authorizedfile" >/dev/null 2>&1; then
+        echo "${colors[r]}В $authorizedfile нет распознаваемого публичного ключа. Парольный вход не изменён.${colors[x]}"
+        return 1
     fi
-    if confirm "${colors[y]}Хотите создать новую пару SSH-ключей?${colors[x]}" "n"; then
-        while true; do
-            read -r -p "${colors[y]}Введите email для привязки к SSH-ключу: ${colors[x]}" email
-            if [[ -n "$email" && "$email" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-                break
-            fi
-        done
-        directory="/root/.ssh"
-        mkdir -p "$directory" || return 1
-        chmod 700 "$directory" || return 1
-        chown root:root "$directory" || return 1
-        key_path="$directory/$currhostname-$DATE"
+    echo "${colors[y]}Проверьте отдельное подключение root именно с нужным ключом, без парольной аутентификации.${colors[x]}"
+    if ! confirm "Вход по ключу проверен? Отключить парольную и keyboard-interactive аутентификацию?" "n"; then
+        echo "${colors[c]}Ключи сохранены. Настройки аутентификации не изменены.${colors[x]}"
+        return 0
+    fi
+    ssh_apply_auth_policy key
+}
 
-        # Генерация ключа — только один раз, результат проверяем по коду возврата
-        if ssh-keygen -t rsa -b 4096 -C "$email" -f "$key_path" -N "" >/dev/null 2>&1; then
-            if apt-get install -y putty-tools >/dev/null 2>&1; then
-                puttygen "$key_path" -o "$key_path.ppk" 2>/dev/null
-                if [ -f "$key_path.ppk" ]; then
-                    echo "${colors[y]}Содержимое файла $key_path.ppk (Скопируйте его!):${colors[x]}"
-                    echo "---------------------------------------------"
-                    cat "$key_path.ppk"
-                    echo "---------------------------------------------"
-                    echo -e "${colors[r]}Ключ $key_path.ppk лучше удалить с сервера после копирования.${colors[x]}"
-                    echo -e "${colors[r]}WARNING: this is a private key. Copy it now and delete it (and $key_path) from the server.${colors[x]}"
-                    echo ""
-                    if confirm "${colors[r]}Удаляем?${colors[x]}" "n"; then
-                        rm "$key_path.ppk"
-                    fi
-                fi
-            fi
-        else
-            echo "${colors[r]}Ошибка генерации SSH-ключа.${colors[x]}"
-            return
+
+
+ssh_prepare_key_directory() {
+    local directory
+    directory=$(dirname "$authorizedfile")
+    mkdir -p "$directory" &&
+        chmod 700 "$directory" &&
+        chown root:root "$directory"
+}
+
+ssh_public_key_info() {
+    printf '%s\n' "$1" | ssh-keygen -l -E sha256 -f /dev/stdin 2>/dev/null
+}
+
+# Snapshot не позволяет записать устаревший список после чужого изменения.
+ssh_commit_authorized_keys() {
+    local snapshot="$1" replacement="$2" existed="$3" backup
+    if [ "$existed" -eq 1 ]; then
+        if ! cmp -s "$authorizedfile" "$snapshot"; then
+            echo "${colors[r]}Список ключей изменился. Повторите операцию.${colors[x]}"
+            return 1
         fi
-
-        if [ -f "$key_path.pub" ]; then
-            if ! grep -qF "$(cat "$key_path.pub")" "$authorizedfile" 2>/dev/null; then
-                printf '\n' >> "$authorizedfile" || return 1
-                cat "$key_path.pub" >> "$authorizedfile" || return 1
-                echo "${colors[y]}Ключ добавлен в authorized_keys.${colors[x]}"
-            else
-                echo "${colors[c]}Этот ключ уже есть в списке. Пропускаем.${colors[x]}"
-            fi
-            chmod 600 "$authorizedfile" || return 1
-            chown root:root "$authorizedfile" || return 1
+        backup=$(mktemp "${authorizedfile}.bak_$(date +%Y%m%d_%H%M%S)_XXXXXX") || return 1
+        if ! cp -p "$authorizedfile" "$backup"; then
+            rm -f "$backup"
+            return 1
         fi
+        echo "${colors[c]}Резервная копия списка ключей: $backup${colors[x]}"
+    elif [ -e "$authorizedfile" ]; then
+        echo "${colors[r]}Файл ключей уже создан другим процессом. Повторите операцию.${colors[x]}"
+        return 1
+    fi
+    chmod 600 "$replacement" &&
+        chown root:root "$replacement" &&
+        mv "$replacement" "$authorizedfile"
+}
 
+
+ssh_authorize_public_key() {
+    local public_key="$1" type blob comment info fingerprint snapshot replacement existed=0 result=0
+    public_key="${public_key%$'\r'}"
+    read -r type blob comment <<< "$public_key"
+    case "$type" in
+        ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+        *)
+            echo "${colors[r]}Нужен публичный ключ OpenSSH одной строкой: ssh-rsa AAAA... или ssh-ed25519 AAAA... Приватный ключ не принимается.${colors[x]}"
+            return 1 ;;
+    esac
+    public_key="$type $blob${comment:+ $comment}"
+    if ! info=$(ssh_public_key_info "$public_key"); then
+        echo "${colors[r]}Публичный ключ повреждён или неполон. Скопируйте всю строку.${colors[x]}"
+        return 1
+    fi
+    fingerprint=$(printf '%s\n' "$info" | awk '{print $2}')
+    if [ -f "$authorizedfile" ] &&
+        ssh-keygen -l -E sha256 -f "$authorizedfile" 2>/dev/null |
+            awk -v fp="$fingerprint" '$2 == fp {found=1} END {exit !found}'; then
+        echo "${colors[c]}Ключ $fingerprint уже есть. Его существующие ограничения сохранены.${colors[x]}"
+        return 0
+    fi
+    ssh_prepare_key_directory || return 1
+    snapshot=$(mktemp) || return 1
+    replacement=$(mktemp "$(dirname "$authorizedfile")/.authorized_keys.XXXXXX") ||
+        { rm -f "$snapshot"; return 1; }
+    if [ -e "$authorizedfile" ]; then
+        existed=1
+        if ! cp -p "$authorizedfile" "$snapshot"; then
+            rm -f "$snapshot" "$replacement"
+            return 1
+        fi
+    fi
+    if ! {
+        cat "$snapshot"
+        printf '\n%s\n' "$public_key"
+    } > "$replacement" || ! ssh_commit_authorized_keys "$snapshot" "$replacement" "$existed"; then
+        result=1
+    fi
+    rm -f "$snapshot" "$replacement"
+    [ "$result" -eq 0 ] && echo "${colors[g]}Добавлен публичный ключ: $fingerprint${colors[x]}"
+    return "$result"
+}
+
+ssh_import_public_key() {
+    local public_key
+    echo "${colors[g]}Настроить свою пару ключей: добавить публичный ключ root.${colors[x]}"
+    echo "Вставьте одну полную строку из .pub (ssh-rsa AAAA... / ssh-ed25519 AAAA...). Приватный ключ остаётся у вас."
+    read -r -p "Публичный ключ (Enter или 0 — назад): " public_key || return 0
+    [[ -n "$public_key" && "$public_key" != "0" ]] || return 0
+    ssh_authorize_public_key "$public_key" || return 1
+    ssh_enable_key_only
+}
+
+ssh_create_key_pair() {
+    local email directory safe_host key_directory key_path export_file
+    while true; do
+        read -r -p "Email для ключа (Enter или 0 — назад): " email || return 0
+        [[ -n "$email" && "$email" != "0" ]] || return 0
+        [[ "$email" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] && break
+        echo "${colors[r]}Некорректный email.${colors[x]}"
+    done
+    ssh_prepare_key_directory || return 1
+    directory=$(dirname "$authorizedfile")
+    safe_host="${currhostname//[^a-zA-Z0-9_.-]/_}"
+    key_directory=$(mktemp -d "$directory/${safe_host:-host}-$(date +%Y%m%d_%H%M%S)-XXXXXX") || return 1
+    key_path="$key_directory/id_rsa"
+    if ! ssh-keygen -q -t rsa -b 4096 -C "$email" -f "$key_path" -N ""; then
+        echo "${colors[r]}Ошибка генерации ключа. Каталог: $key_directory${colors[x]}"
+        return 1
+    fi
+    ssh_authorize_public_key "$(cat "$key_path.pub")" || return 1
+    export_file="$key_path"
+    if command_exists puttygen || install_package putty-tools; then
+        if puttygen "$key_path" -o "$key_path.ppk" && [ -s "$key_path.ppk" ]; then
+            chmod 600 "$key_path.ppk"
+            export_file="$key_path.ppk"
+        fi
+    fi
+    echo "${colors[g]}Создана отдельная пара: $key_path и $key_path.pub${colors[x]}"
+    echo "Приватный ключ для скачивания: $export_file"
+    # Пишем приватные данные только в интерактивный терминал, минуя --log/tee.
+    if tty -s; then
+        printf '\nПриватный ключ для копирования:\n' > /dev/tty
+        if ! cat "$export_file" > /dev/tty; then
+            echo "${colors[y]}Не удалось вывести ключ в терминал. Скачайте файл по SFTP.${colors[x]}"
+        elif confirm "Приватный ключ скопирован? Удалить приватные файлы этой новой пары с сервера?" "n"; then
+            rm -f "$key_path" "$key_path.ppk"
+        fi
+    else
+        echo "Приватные данные не выводятся в лог или перенаправленный вывод. Скачайте файл по SFTP."
     fi
     ssh_enable_key_only
 }
+
+ssh_allow_password_login() {
+    if [ "$(passwd -S root 2>/dev/null | awk '{print $2}')" != "P" ]; then
+        echo "${colors[r]}У root не установлен рабочий пароль или он заблокирован. Сначала задайте его командой: passwd root${colors[x]}"
+        return 1
+    fi
+    confirm_dangerous "Разрешить вход root по паролю? Все существующие ключи останутся действовать." || return 0
+    ssh_check_auth_service || return 1
+    ssh_apply_auth_policy password
+}
+
+ssh_manage_authorized_keys() {
+    local snapshot replacement line info fingerprint selected choice result count
+    local -a fingerprints=() descriptions=()
+    local -A seen=()
+    while true; do
+        if [ ! -s "$authorizedfile" ]; then
+            echo "${colors[c]}В $authorizedfile нет ключей.${colors[x]}"
+            return 0
+        fi
+        snapshot=$(mktemp) || return 1
+        cp -p "$authorizedfile" "$snapshot" || { rm -f "$snapshot"; return 1; }
+        fingerprints=(); descriptions=(); seen=()
+        while IFS= read -r line || [ -n "$line" ]; do
+            info=$(ssh_public_key_info "$line") || continue
+            fingerprint=$(printf '%s\n' "$info" | awk '{print $2}')
+            [ -z "${seen[$fingerprint]:-}" ] || continue
+            seen["$fingerprint"]=1
+            fingerprints+=("$fingerprint")
+            descriptions+=("$info")
+        done < "$snapshot"
+        echo "${colors[g]}Разрешённые ключи root: $authorizedfile${colors[x]}"
+        count="${#fingerprints[@]}"
+        if [ "$count" -eq 0 ]; then
+            echo "Распознаваемые публичные ключи не найдены. Файл не изменён."
+            rm -f "$snapshot"
+            return 0
+        fi
+        for choice in "${!descriptions[@]}"; do
+            printf '%d. %s\n' "$((choice + 1))" "${descriptions[$choice]}"
+        done
+        read -r -p "Номер ключа для отзыва (Enter или 0 — назад): " choice || choice=0
+        if [[ -z "$choice" || "$choice" = "0" ]]; then rm -f "$snapshot"; return 0; fi
+        if [[ ! "$choice" =~ ^[1-9][0-9]{0,5}$ ]] || [ "$choice" -gt "$count" ]; then
+            echo "${colors[r]}Некорректный номер.${colors[x]}"
+            rm -f "$snapshot"
+            continue
+        fi
+        selected="${fingerprints[$((choice - 1))]}"
+        if [ "$count" -eq 1 ]; then
+            if ! ssh_check_auth_service || ! info=$(ssh_auth_effective root) ||
+                ! printf '%s\n' "$info" | ssh_auth_policy_matches password ||
+                [ "$(passwd -S root 2>/dev/null | awk '{print $2}')" != "P" ]; then
+                echo "${colors[r]}Это последний ключ. Сначала разрешите парольный вход пунктом 4 и проверьте его отдельным подключением.${colors[x]}"
+                rm -f "$snapshot"
+                return 1
+            fi
+            echo "${colors[y]}Это последний ключ. Подтверждайте только после отдельного успешного входа root по паролю.${colors[x]}"
+        else
+            echo "${colors[y]}Убедитесь, что у вас есть другой рабочий ключ или проверенный парольный вход.${colors[x]}"
+        fi
+        if ! confirm_dangerous "Отозвать ключ $selected из $authorizedfile? Все записи этого ключа, включая дубли, будут удалены."; then
+            rm -f "$snapshot"
+            return 0
+        fi
+        replacement=$(mktemp "$(dirname "$authorizedfile")/.authorized_keys.XXXXXX") ||
+            { rm -f "$snapshot"; return 1; }
+        while IFS= read -r line || [ -n "$line" ]; do
+            fingerprint=$(ssh_public_key_info "$line" | awk '{print $2}') || fingerprint=""
+            [ "$fingerprint" = "$selected" ] || printf '%s\n' "$line"
+        done < "$snapshot" > "$replacement"
+        result=0
+        ssh_commit_authorized_keys "$snapshot" "$replacement" 1 || result=1
+        rm -f "$snapshot" "$replacement"
+        [ "$result" -eq 0 ] && echo "${colors[g]}Ключ отозван из $authorizedfile. Остальные ключи сохранены.${colors[x]}"
+        return "$result"
+    done
+}
+
+setup_ssh_keys() {
+    local choice
+    while true; do
+        echo
+        echo "${colors[g]}=== Управление SSH-доступом root ===${colors[x]}"
+        echo "1. Создать новую пару ключей"
+        echo "2. Проверить и исправить вход по существующему ключу"
+        echo "3. Показать разрешённые ключи / отозвать выбранный"
+        echo "4. Разрешить парольный вход, сохранив ключи"
+        echo "5. Настроить свою пару ключей (вставить публичный ключ)"
+        echo "0. Назад"
+        read -r -p "Выбор: " choice || return 0
+        case "$choice" in
+            1) ssh_create_key_pair; pause_menu ;;
+            2) ssh_enable_key_only; pause_menu ;;
+            3) ssh_manage_authorized_keys; pause_menu ;;
+            4) ssh_allow_password_login; pause_menu ;;
+            5) ssh_import_public_key; pause_menu ;;
+            0) return 0 ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+    done
+}
+
 
 # Socket activation требует пересоздать слушатель, а не только reload sshd.
 ssh_apply_listener() {
@@ -4795,7 +5006,7 @@ while true; do
     echo "${colors[c]}2.${colors[x]}  ${colors[g]}Настройка сети${colors[x]}"
     echo "${colors[c]}3.${colors[x]}  ${colors[g]}Изменить локаль${colors[x]}"
     echo "${colors[c]}4.${colors[x]}  ${colors[g]}Настройка NTP${colors[x]}"
-    echo "${colors[c]}5.${colors[x]}  ${colors[g]}Настроить SSH-ключи${colors[x]}"
+    echo "${colors[c]}5.${colors[x]}  ${colors[g]}Управление SSH-ключами и входом${colors[x]}"
     echo "${colors[c]}6.${colors[x]}  ${colors[g]}Изменить порт SSH${colors[x]}"
     echo "${colors[c]}7.${colors[x]}  ${colors[g]}Установить и настроить UFW${colors[x]}"
     echo "${colors[c]}8.${colors[x]}  ${colors[g]}Добавить пользователя${colors[x]}"
@@ -4812,7 +5023,7 @@ while true; do
         2)  network_menu ;;
         3)  setup_locale; pause_menu ;;
         4)  location_menu ;;
-        5)  setup_ssh_keys; pause_menu ;;
+        5)  setup_ssh_keys ;;
         6)  change_ssh_port; pause_menu ;;
         7)  configure_ufw ;;
         8)  add_new_user; pause_menu ;;
