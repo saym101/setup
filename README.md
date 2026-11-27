@@ -89,7 +89,7 @@ This script seamlessly integrates with my custom LAMP/LEMP installer:
 
 1.  **Download the script:**
     ```bash
-    wget https://raw.githubusercontent.com/saym101/setup/main/setup.sh
+    wget -O setup.sh https://raw.githubusercontent.com/saym101/setup/main/setup.sh
     ```
 
 2.  **Make it executable:**
