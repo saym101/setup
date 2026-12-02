@@ -89,7 +89,7 @@
 
 1.  **Скачать скрипт:**
     ```bash
-    wget https://raw.githubusercontent.com/saym101/setup/main/setup.sh
+    wget -O setup.sh https://raw.githubusercontent.com/saym101/setup/main/setup.sh
     ```
 
 2.  **Сделать исполняемым:**
