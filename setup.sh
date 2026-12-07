@@ -4256,8 +4256,13 @@ FAIL2BAN_SSHD_OVERRIDE
                         read -r -p "Введите порт(ы) через запятую: " jail_port
                         read -r -p "Путь к логу (напр. /var/log/syslog): " jail_log
                         [ -z "$jail_log" ] && jail_log="/var/log/syslog"
-                        read -r -p "Имя фильтра Fail2Ban (без .conf; по умолчанию имя правила): " jail_filter
-                        [ -z "$jail_filter" ] && jail_filter="$jail_name"
+                        read -r -p "Имя фильтра Fail2Ban (Enter: CommuniGate-фильтр для имени communigate-*): " jail_filter
+                        if [ -z "$jail_filter" ]; then
+                            case "$jail_name" in
+                                communigate-*) jail_filter="communigate-pro" ;;
+                                *) jail_filter="$jail_name" ;;
+                            esac
+                        fi
                         jail_filter="${jail_filter%.conf}"
                         ;;
                 esac
@@ -4273,8 +4278,57 @@ FAIL2BAN_SSHD_OVERRIDE
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
                 fi
-                if [ ! -f "/etc/fail2ban/filter.d/${jail_filter}.conf" ]; then
-                    echo "${colors[r]}Фильтр не найден: /etc/fail2ban/filter.d/${jail_filter}.conf${colors[x]}"
+
+                if [ "$jail_filter" = "communigate-pro" ]; then
+                    case "$jail_log" in
+                        /var/CommuniGate/SystemLogs/*/*) ;;
+                        *)
+                            echo "${colors[r]}Для фильтра CommuniGate укажи supplementary Login/Logout log под /var/CommuniGate/SystemLogs/, а не /var/log/syslog.${colors[x]}"
+                            echo "Найти точный файл: grep -R -l -E '01[[:space:]]+failure[[:space:]]' /var/CommuniGate/SystemLogs"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                            ;;
+                    esac
+                    local cg_ports=",$(printf '%s' "$jail_port" | tr -d '[:space:]'),"
+                    case "$cg_ports" in
+                        *,25,*|*,465,*|*,587,*|*,143,*|*,993,*) ;;
+                        *)
+                            echo "${colors[y]}Присланные записи относятся к SMTP/IMAP. С портом $jail_port Fail2Ban блокировал бы только этот порт, а не SMTP/IMAP.${colors[x]}"
+                            echo "Для блокировки этих попыток укажи реальные порты SMTP/IMAP сервера (обычно 25,465,587,143,993); 8011 добавляй только если нужно закрывать его для тех же IP."
+                            ;;
+                    esac
+                    if [ ! -f /etc/fail2ban/filter.d/communigate-pro.conf ]; then
+                        local filter_temp
+                        filter_temp=$(mktemp /etc/fail2ban/filter.d/communigate-pro.conf.tmp.XXXXXX) || {
+                            echo "${colors[r]}Не удалось создать временный файл фильтра CommuniGate.${colors[x]}"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                        }
+                        if ! cat > "$filter_temp" <<'FAIL2BAN_FILTER'
+[Definition]
+# CommuniGate supplementary Login/Logout log: hh:mm:ss.mmm 01 failure account [IP]:port service method
+datepattern = ^%%H:%%M:%%S\.%%f
+failregex = ^\s*01 failure \S+\s+\[<HOST>\]:\d+\s+\S+\s+\S+$
+ignoreregex =
+FAIL2BAN_FILTER
+                        then
+                            rm -f "$filter_temp"
+                            echo "${colors[r]}Не удалось записать фильтр CommuniGate.${colors[x]}"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                        fi
+                        chmod 644 "$filter_temp" && mv -f "$filter_temp" /etc/fail2ban/filter.d/communigate-pro.conf || {
+                            rm -f "$filter_temp"
+                            echo "${colors[r]}Не удалось установить фильтр CommuniGate.${colors[x]}"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                        }
+                        echo "${colors[g]}Создан фильтр /etc/fail2ban/filter.d/communigate-pro.conf${colors[x]}"
+                    fi
+                fi
+
+                if [ ! -f "/etc/fail2ban/filter.d/$jail_filter.conf" ]; then
+                    echo "${colors[r]}Фильтр не найден: /etc/fail2ban/filter.d/$jail_filter.conf${colors[x]}"
                     echo "${colors[y]}Правило не создано. Создайте фильтр или укажите существующий.${colors[x]}"
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
