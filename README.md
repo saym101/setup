@@ -69,6 +69,8 @@ Add new sudo users with automatic SSH key deployment and credentials logging (un
 ### 🛡 Fail2Ban
 Protect SSH, Web, and Mail services from brute-force attacks with automatic port-conflict checking. The SSH jail always follows whatever port is currently configured — including a port you just changed in the same session.
 
+CommuniGate Pro has a dedicated setup path for WebAdmin (HTTPA, default port `8010`), Webmail (HTTPU, default port `8100`), and custom ports. In **Manage Fail2Ban → Check CommuniGate settings**, the script shows each jail's configuration file, enabled state, port, filter, backend, configured log path, and Fail2Ban's currently monitored log files. It flags when today's `/var/CommuniGate/SystemLogs/YYYY-MM-DD.log` is missing from the active paths or an older daily log is still being watched. The diagnostic also reports the daily-log watcher service state and whether it is enabled at boot.
+
 ### 🖥 Dynamic MOTD
 Generates `/etc/update-motd.d/20-server-info`, an ASCII-bordered "server info" panel shown right after SSH login (OpenSSH, PuTTY, MobaXterm — all render it identically):
 * Hostname, OS, kernel, uptime · network summary (default interface/IP/gateway) + SSH port · load, memory, disk (`/`) · UFW & Fail2Ban status · date/time — **every line individually toggleable**, with instant preview.
