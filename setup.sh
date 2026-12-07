@@ -4017,7 +4017,9 @@ setup_fail2ban() {
                     return 1
                 fi
                 echo "${colors[g]}Fail2ban успешно установлен.${colors[x]}"
-                echo "${colors[g]}$(fail2ban-client version)${colors[x]}"
+                local installed_version
+                installed_version="$(dpkg-query -W -f='${Version}' fail2ban 2>/dev/null)"
+                echo "${colors[g]}Версия Fail2Ban: ${installed_version:-неизвестна}${colors[x]}"
             else
                 echo "${colors[r]}Ошибка при установке fail2ban.${colors[x]}"
                 return 1
@@ -4092,6 +4094,37 @@ setup_fail2ban() {
         echo "${colors[g]}Создан базовый конфиг: $local_jail${colors[x]}"
     fi
 
+    # Debian/Ubuntu may not create /var/log/auth.log; use journald for SSH.
+    # .local files are parsed after jail.local and package defaults.
+    local sshd_override="${local_jail_d}/99-setup-sshd-journal.local"
+    cat > "$sshd_override" <<'FAIL2BAN_SSHD_OVERRIDE'
+[sshd]
+backend = systemd
+logpath =
+FAIL2BAN_SSHD_OVERRIDE
+    chmod 644 "$sshd_override"
+
+    if ! systemctl is-active --quiet fail2ban; then
+        if ! systemctl start fail2ban; then
+            echo "${colors[r]}Не удалось запустить Fail2Ban после подготовки конфигурации.${colors[x]}"
+            journalctl -u fail2ban -n 20 --no-pager
+            return 1
+        fi
+    fi
+    local fail2ban_ready=false
+    for _ in {1..10}; do
+        if systemctl is-active --quiet fail2ban && fail2ban-client ping >/dev/null 2>&1; then
+            fail2ban_ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [ "$fail2ban_ready" != true ]; then
+        echo "${colors[r]}Fail2Ban не запустился с подготовленной конфигурацией.${colors[x]}"
+        journalctl -u fail2ban -n 20 --no-pager
+        return 1
+    fi
+
     while true; do
         clear
         local fail2ban_version
@@ -4139,9 +4172,10 @@ setup_fail2ban() {
                 echo "3) Почта (25, 465, 587)"
                 echo "4) Ввести порт вручную"
                 read -r -p "Выберите вариант (1-4): " port_choice
-                local jail_name="" jail_port="" jail_log=""
+                local jail_name="" jail_port="" jail_log="" jail_backend="polling"
                 case $port_choice in
-                    1) jail_name="sshd"; jail_port="$ssh_port"; jail_log="%(sshd_log)s" ;;
+                    # SSH may be logged to journald without /var/log/auth.log.
+                    1) jail_name="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
                     2)
                         jail_name="webserver-auth"
                         jail_port="80,443"
@@ -4211,8 +4245,13 @@ setup_fail2ban() {
                     echo "[${jail_name}]"
                     echo "enabled = true"
                     echo "port = $jail_port"
-                    echo "logpath = $jail_log"
-                    echo "backend = systemd"
+                    if [ "$jail_backend" = "systemd" ]; then
+                        # Empty value overrides the file path inherited from jail.conf.
+                        echo "logpath ="
+                    elif [ -n "$jail_log" ]; then
+                        echo "logpath = $jail_log"
+                    fi
+                    echo "backend = $jail_backend"
                     echo "maxretry = 5"
                     echo "bantime = 10h"
                 } > "$rule_file"
