@@ -4424,34 +4424,54 @@ FAIL2BAN_SSHD_OVERRIDE
                 fi
                 read -r -p "Нажмите Enter для продолжения..."
                 ;;
+
             4)
-                local status_output jail_list active_jails=() selected_jail jail_log_lines
-                status_output=$(fail2ban-client status 2>/dev/null)
-                jail_list=$(printf '%s\n' "$status_output" | sed -n 's/^[[:space:]]*Jail list:[[:space:]]*//p' | tr -d ' ')
-                if [ -z "$jail_list" ]; then
-                    echo "${colors[y]}Нет активных jail для просмотра.${colors[x]}"
+                local all_rule_entries=() entry_file entry_jail selected_jail configured_logpath
+                mapfile -t all_rule_entries < <(list_custom_jail_sections)
+                if [ "${#all_rule_entries[@]}" -eq 0 ]; then
+                    echo "${colors[y]}Пользовательские jail-конфиги не найдены.${colors[x]}"
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
                 fi
-                IFS=',' read -r -a active_jails <<< "$jail_list"
                 echo ""
-                echo "${colors[c]}Активные jail:${colors[x]}"
-                for i in "${!active_jails[@]}"; do
-                    echo "  $((i + 1))) ${active_jails[$i]}"
+                echo "${colors[c]}Выберите jail для просмотра его лога:${colors[x]}"
+                for i in "${!all_rule_entries[@]}"; do
+                    IFS=$'\t' read -r entry_file entry_jail <<< "${all_rule_entries[$i]}"
+                    echo "  $((i + 1))) [$entry_jail] — $entry_file"
                 done
                 echo "  0) Отмена"
-                read -r -p "Выберите jail: " jail_choice
-                if [[ "$jail_choice" =~ ^[0-9]+$ ]] && [ "$jail_choice" -ge 1 ] && [ "$jail_choice" -le "${#active_jails[@]}" ]; then
-                    selected_jail="${active_jails[$((jail_choice - 1))]}"
-                    echo "${colors[y]}Последние события Fail2Ban для [$selected_jail]:${colors[x]}"
-                    jail_log_lines=$(journalctl -u fail2ban --no-pager -n 500 2>/dev/null | grep -F "[$selected_jail]" | tail -n 50)
-                    if [ -n "$jail_log_lines" ]; then
-                        printf '%s\n' "$jail_log_lines"
-                    elif [ -r /var/log/fail2ban.log ]; then
-                        grep -F "[$selected_jail]" /var/log/fail2ban.log | tail -n 50 ||
-                            echo "${colors[y]}В журнале пока нет записей для этого jail.${colors[x]}"
+                read -r -p "Введите номер: " jail_choice
+                if [[ "$jail_choice" =~ ^[0-9]+$ ]] && [ "$jail_choice" -ge 1 ] && [ "$jail_choice" -le "${#all_rule_entries[@]}" ]; then
+                    IFS=$'\t' read -r entry_file selected_jail <<< "${all_rule_entries[$((jail_choice - 1))]}"
+                    configured_logpath=$(awk -v target="[$selected_jail]" '
+                        /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+                            in_section = ($0 == target)
+                            next
+                        }
+                        in_section && /^[[:space:]]*logpath[[:space:]]*=/ {
+                            sub(/^[^=]*=[[:space:]]*/, "")
+                            print
+                            exit
+                        }
+                    ' "$entry_file")
+                    echo ""
+                    echo "${colors[y]}Последние строки лога для [$selected_jail]:${colors[x]}"
+                    if [ -n "$configured_logpath" ] && [[ "$configured_logpath" != *'$('* ]]; then
+                        local matched_log=0 log_file
+                        while IFS= read -r log_file; do
+                            [ -f "$log_file" ] || continue
+                            matched_log=1
+                            echo "--- $log_file ---"
+                            tail -n 50 -- "$log_file"
+                        done < <(compgen -G "$configured_logpath" || true)
+                        if [ "$matched_log" -eq 0 ]; then
+                            echo "${colors[r]}Файл лога не найден или недоступен: $configured_logpath${colors[x]}"
+                        fi
                     else
-                        echo "${colors[y]}Записи этого jail в журнале Fail2Ban не найдены.${colors[x]}"
+                        echo "${colors[y]}В конфиге нет явного logpath. События самого Fail2Ban для этого jail:${colors[x]}"
+                        journalctl -u fail2ban --no-pager -n 500 2>/dev/null |
+                            grep -F "[$selected_jail]" | tail -n 50 ||
+                            echo "${colors[y]}Записи для этого jail не найдены в журнале Fail2Ban.${colors[x]}"
                     fi
                 else
                     echo "${colors[c]}Просмотр отменён.${colors[x]}"
