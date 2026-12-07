@@ -4301,7 +4301,7 @@ FAIL2BAN_SSHD_OVERRIDE
                             printf '%s\n' '[Definition]'
                             printf '%s\n' '# CommuniGate HTTP Admin login failures'
                             printf '%s\n' 'datepattern = ^%%H:%%M:%%S\.%%f'
-                            printf '%s\n' 'failregex = ^\s*\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
+                            printf '%s\n' 'failregex = ^\s*\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
                             printf '%s\n' 'ignoreregex ='
                         } > "$filter_temp" && chmod 644 "$filter_temp" && mv -f "$filter_temp" "$filter_file" || {
                             rm -f "$filter_temp"
