@@ -4228,10 +4228,10 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo "1) SSH (порт $ssh_port)"
                 echo "2) Web (80, 443)"
                 echo "3) Почта (25, 465, 587)"
-                echo "4) CommuniGate Pro WebAdmin (8011)"
+                echo "4) CommuniGate Pro (WebAdmin 8010 / Webmail 8100 / свой порт)"
                 echo "5) Ввести порт вручную"
                 read -r -p "Выберите вариант (1-5): " port_choice
-                local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling" setup_communigate=0
+                local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling" setup_communigate=0 cg_service="" cg_choice="" cg_custom_type=""
                 case $port_choice in
                     # SSH may be logged to journald without /var/log/auth.log.
                     1) jail_name="sshd"; jail_filter="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
@@ -4252,9 +4252,41 @@ FAIL2BAN_SSHD_OVERRIDE
                         ;;
                     3) jail_name="postfix"; jail_filter="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
                     4)
-                        jail_name="communigate-webadmin"
-                        jail_filter="communigate-webadmin"
-                        jail_port="8011"
+                        echo "1) WebAdmin (HTTPA), порт по умолчанию 8010"
+                        echo "2) Веб-интерфейс почты (HTTPU), порт по умолчанию 8100"
+                        echo "3) Пользовательский порт"
+                        read -r -p "Выберите интерфейс (1-3): " cg_choice
+                        case "$cg_choice" in
+                            1)
+                                cg_service="HTTPA"
+                                read -r -p "Порт WebAdmin (Enter: 8010): " jail_port
+                                [ -z "$jail_port" ] && jail_port="8010"
+                                ;;
+                            2)
+                                cg_service="HTTPU"
+                                read -r -p "Порт веб-интерфейса почты (Enter: 8100): " jail_port
+                                [ -z "$jail_port" ] && jail_port="8100"
+                                ;;
+                            3)
+                                read -r -p "Введите порт CommuniGate: " jail_port
+                                echo "1) WebAdmin (HTTPA)"
+                                echo "2) Веб-интерфейс почты (HTTPU)"
+                                read -r -p "Какой интерфейс работает на этом порту (1-2): " cg_custom_type
+                                case "$cg_custom_type" in
+                                    1) cg_service="HTTPA" ;;
+                                    2) cg_service="HTTPU" ;;
+                                    *) cg_service="" ;;
+                                esac
+                                ;;
+                            *) cg_service="" ;;
+                        esac
+                        if [ -z "$cg_service" ] || ! validate_port "$jail_port"; then
+                            echo "${colors[r]}Нужно выбрать тип интерфейса и указать порт от 1 до 65535.${colors[x]}"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                        fi
+                        jail_name="communigate-${cg_service,,}-${jail_port}"
+                        jail_filter="communigate-${cg_service,,}-current-day"
                         jail_log="/var/CommuniGate/SystemLogs/$(date +%F).log"
                         setup_communigate=1
                         ;;
@@ -4290,7 +4322,7 @@ FAIL2BAN_SSHD_OVERRIDE
                         read -r -p "Нажмите Enter для продолжения..."
                         continue
                     fi
-                    local filter_file="/etc/fail2ban/filter.d/communigate-webadmin.conf" filter_temp
+                    local filter_file="/etc/fail2ban/filter.d/$jail_filter.conf" filter_temp
                     if [ ! -f "$filter_file" ]; then
                         filter_temp=$(mktemp "${filter_file}.tmp.XXXXXX") || {
                             echo "${colors[r]}Не удалось создать временный файл фильтра CommuniGate.${colors[x]}"
@@ -4299,13 +4331,13 @@ FAIL2BAN_SSHD_OVERRIDE
                         }
                         {
                             printf '%s\n' '[Definition]'
-                            printf '%s\n' '# CommuniGate HTTP Admin login failures'
+                            printf '%s\n' "# CommuniGate $cg_service login failures"
                             printf '%s\n' 'datepattern = ^%%H:%%M:%%S\.%%f'
-                            printf '%s\n' 'failregex = ^\s*\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
+                            printf '%s\n' "failregex = ^\\s*\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\s+\\d+\\s+$cg_service-\\d+\\(\\[<HOST>\\]:\\d+\\)\\s+failed to login as .+\\. Error Code=.*$"
                             printf '%s\n' 'ignoreregex ='
                         } > "$filter_temp" && chmod 644 "$filter_temp" && mv -f "$filter_temp" "$filter_file" || {
                             rm -f "$filter_temp"
-                            echo "${colors[r]}Не удалось установить HTTPA-фильтр CommuniGate.${colors[x]}"
+                            echo "${colors[r]}Не удалось установить фильтр CommuniGate $cg_service.${colors[x]}"
                             read -r -p "Нажмите Enter для продолжения..."
                             continue
                         }
@@ -4333,23 +4365,28 @@ FAIL2BAN_SSHD_OVERRIDE
                     [ -f "$watcher_unit" ] && backup_file "$watcher_unit" >/dev/null
                     cat > "$watcher_script" <<'COMMUNIGATE_WATCHER'
 #!/bin/bash
-jail_name="communigate-webadmin"
 log_dir="/var/CommuniGate/SystemLogs"
 while true; do
     current_log="${log_dir}/$(date +%F).log"
-    if [ -f "$current_log" ] && fail2ban-client status "$jail_name" >/dev/null 2>&1; then
+    active_jails=$(fail2ban-client status 2>/dev/null | sed -n 's/^[[:space:]]*Jail list:[[:space:]]*//p' | tr ',' '\n')
+    while IFS= read -r jail_name; do
+        jail_name="$(printf '%s' "$jail_name" | xargs)"
+        case "$jail_name" in
+            communigate-httpa-*|communigate-httpu-*|communigate-webadmin) ;;
+            *) continue ;;
+        esac
         monitored=$(fail2ban-client get "$jail_name" logpath 2>/dev/null || true)
         mapfile -t watched_logs < <(printf '%s\n' "$monitored" | grep -oE '/var/CommuniGate/SystemLogs/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log' | sort -u)
         for watched_log in "${watched_logs[@]}"; do
-            if [ "$watched_log" != "$current_log" ]; then
+            if [ "$watched_log" != "$current_log" ] || [ ! -f "$current_log" ]; then
                 fail2ban-client set "$jail_name" dellogpath "$watched_log" >/dev/null 2>&1 || true
             fi
         done
-        if ! printf '%s\n' "${watched_logs[@]}" | grep -Fqx -- "$current_log"; then
+        if [ -f "$current_log" ] && ! printf '%s\n' "${watched_logs[@]}" | grep -Fqx -- "$current_log"; then
             # Newly created daily log: read records written since midnight.
             fail2ban-client set "$jail_name" addlogpath "$current_log" >/dev/null 2>&1 || true
         fi
-    fi
+    done <<< "$active_jails"
     sleep 10
 done
 COMMUNIGATE_WATCHER
