@@ -4228,9 +4228,10 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo "1) SSH (порт $ssh_port)"
                 echo "2) Web (80, 443)"
                 echo "3) Почта (25, 465, 587)"
-                echo "4) Ввести порт вручную"
-                read -r -p "Выберите вариант (1-4): " port_choice
-                local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling"
+                echo "4) CommuniGate Pro WebAdmin (8011)"
+                echo "5) Ввести порт вручную"
+                read -r -p "Выберите вариант (1-5): " port_choice
+                local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling" setup_communigate=0
                 case $port_choice in
                     # SSH may be logged to journald without /var/log/auth.log.
                     1) jail_name="sshd"; jail_filter="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
@@ -4251,19 +4252,20 @@ FAIL2BAN_SSHD_OVERRIDE
                         ;;
                     3) jail_name="postfix"; jail_filter="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
                     4)
+                        jail_name="communigate-webadmin"
+                        jail_filter="communigate-webadmin"
+                        jail_port="8011"
+                        jail_log="/var/CommuniGate/SystemLogs/$(date +%F).log"
+                        setup_communigate=1
+                        ;;
+                    5)
                         read -r -p "Введите имя правила (латиница, напр. myapp): " jail_name
                         [ -z "$jail_name" ] && jail_name="custom"
                         read -r -p "Введите порт(ы) через запятую: " jail_port
                         read -r -p "Путь к логу (напр. /var/log/syslog): " jail_log
                         [ -z "$jail_log" ] && jail_log="/var/log/syslog"
-                        read -r -p "Имя фильтра Fail2Ban (Enter: для communigate-8011 используется HTTPA): " jail_filter
-                        if [ -z "$jail_filter" ]; then
-                            case "$jail_name" in
-                                communigate-8011) jail_filter="communigate-httpa" ;;
-                                communigate-*) jail_filter="communigate-pro" ;;
-                                *) jail_filter="$jail_name" ;;
-                            esac
-                        fi
+                        read -r -p "Имя фильтра Fail2Ban (без .conf): " jail_filter
+                        [ -z "$jail_filter" ] && jail_filter="$jail_name"
                         jail_filter="${jail_filter%.conf}"
                         ;;
                 esac
@@ -4282,71 +4284,32 @@ FAIL2BAN_SSHD_OVERRIDE
 
 
 
-                if [ "$jail_filter" = "communigate-pro" ] || [ "$jail_filter" = "communigate-httpa" ]; then
-                    if [ "$jail_filter" = "communigate-httpa" ]; then
-                        case "$jail_log" in
-                            /var/CommuniGate/SystemLogs/*.log) ;;
-                            *)
-                                echo "${colors[r]}Для HTTPA фильтра укажи основной дневной лог CommuniGate под /var/CommuniGate/SystemLogs/, а не /var/log/syslog.${colors[x]}"
-                                echo "Найти лог с отказами: grep -R -l -E 'HTTPA-[0-9]+.*failed to login as' /var/CommuniGate/SystemLogs"
-                                read -r -p "Нажмите Enter для продолжения..."
-                                continue
-                                ;;
-                        esac
-                    else
-                        case "$jail_log" in
-                            /var/CommuniGate/SystemLogs/*/*) ;;
-                            *)
-                                echo "${colors[r]}Для общего фильтра CommuniGate укажи supplementary Login/Logout log под /var/CommuniGate/SystemLogs/.${colors[x]}"
-                                echo "Найти точный файл: grep -R -l -E '01[[:space:]]+failure[[:space:]]' /var/CommuniGate/SystemLogs"
-                                read -r -p "Нажмите Enter для продолжения..."
-                                continue
-                                ;;
-                        esac
+                if [ "$setup_communigate" -eq 1 ]; then
+                    if [ ! -f "$jail_log" ]; then
+                        echo "${colors[r]}Не найден текущий дневной лог CommuniGate: $jail_log${colors[x]}"
+                        read -r -p "Нажмите Enter для продолжения..."
+                        continue
                     fi
-
-                    if [ "$jail_filter" = "communigate-pro" ]; then
-                        local cg_ports=",$(printf '%s' "$jail_port" | tr -d '[:space:]'),"
-                        case "$cg_ports" in
-                            *,25,*|*,465,*|*,587,*|*,143,*|*,993,*) ;;
-                            *)
-                                echo "${colors[y]}Фильтр CommuniGate учитывает ошибки входа во всех службах. Эти порты не блокируют показанные попытки SMTP/IMAP без портов самих почтовых служб.${colors[x]}"
-                                echo "Для показанных ошибок укажи порты SMTP/IMAP, которые слушает сервер (обычно 25,465,587,143,993)."
-                                if ! confirm "Продолжить с портами $jail_port?" "n"; then
-                                    read -r -p "Нажмите Enter для продолжения..."
-                                    continue
-                                fi
-                                ;;
-                        esac
-                    fi
-
-                    if [ ! -f "/etc/fail2ban/filter.d/$jail_filter.conf" ]; then
-                        local filter_temp filter_regex
-                        filter_temp=$(mktemp "/etc/fail2ban/filter.d/$jail_filter.conf.tmp.XXXXXX") || {
+                    local filter_file="/etc/fail2ban/filter.d/communigate-webadmin.conf" filter_temp
+                    if [ ! -f "$filter_file" ]; then
+                        filter_temp=$(mktemp "${filter_file}.tmp.XXXXXX") || {
                             echo "${colors[r]}Не удалось создать временный файл фильтра CommuniGate.${colors[x]}"
                             read -r -p "Нажмите Enter для продолжения..."
                             continue
                         }
-                        if [ "$jail_filter" = "communigate-httpa" ]; then
-                            filter_regex='^\s*\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
-                        else
-                            filter_regex='^\s*01 failure \S+\s+\[<HOST>\]:\d+\s+\S+\s+\S+$'
-                        fi
                         {
                             printf '%s\n' '[Definition]'
-                            printf '%s\n' '# CommuniGate auth log with hh:mm:ss.mmm timestamps'
+                            printf '%s\n' '# CommuniGate HTTP Admin login failures'
                             printf '%s\n' 'datepattern = ^%%H:%%M:%%S\.%%f'
-                            printf 'failregex = %s\n' "$filter_regex"
+                            printf '%s\n' 'failregex = ^\s*\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
                             printf '%s\n' 'ignoreregex ='
-                        } > "$filter_temp" &&
-                            chmod 644 "$filter_temp" &&
-                            mv -f "$filter_temp" "/etc/fail2ban/filter.d/$jail_filter.conf" || {
-                                rm -f "$filter_temp"
-                                echo "${colors[r]}Не удалось установить фильтр CommuniGate.${colors[x]}"
-                                read -r -p "Нажмите Enter для продолжения..."
-                                continue
-                            }
-                        echo "${colors[g]}Создан фильтр /etc/fail2ban/filter.d/$jail_filter.conf${colors[x]}"
+                        } > "$filter_temp" && chmod 644 "$filter_temp" && mv -f "$filter_temp" "$filter_file" || {
+                            rm -f "$filter_temp"
+                            echo "${colors[r]}Не удалось установить HTTPA-фильтр CommuniGate.${colors[x]}"
+                            read -r -p "Нажмите Enter для продолжения..."
+                            continue
+                        }
+                        echo "${colors[g]}Создан фильтр $filter_file${colors[x]}"
                     fi
                 fi
 
@@ -4361,6 +4324,55 @@ FAIL2BAN_SSHD_OVERRIDE
                     echo "${colors[y]}Правило не создано. Укажите существующий лог или выберите backend systemd для журнала systemd.${colors[x]}"
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
+                fi
+
+                if [ "$setup_communigate" -eq 1 ]; then
+                    local watcher_script="/usr/local/sbin/fail2ban-communigate-logwatch"
+                    local watcher_unit="/etc/systemd/system/fail2ban-communigate-logwatch.service"
+                    [ -f "$watcher_script" ] && backup_file "$watcher_script" >/dev/null
+                    [ -f "$watcher_unit" ] && backup_file "$watcher_unit" >/dev/null
+                    cat > "$watcher_script" <<'COMMUNIGATE_WATCHER'
+#!/bin/bash
+jail_name="communigate-webadmin"
+log_dir="/var/CommuniGate/SystemLogs"
+while true; do
+    current_log="${log_dir}/$(date +%F).log"
+    if [ -f "$current_log" ] && fail2ban-client status "$jail_name" >/dev/null 2>&1; then
+        monitored=$(fail2ban-client get "$jail_name" logpath 2>/dev/null || true)
+        mapfile -t watched_logs < <(printf '%s\n' "$monitored" | grep -oE '/var/CommuniGate/SystemLogs/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log' | sort -u)
+        for watched_log in "${watched_logs[@]}"; do
+            if [ "$watched_log" != "$current_log" ]; then
+                fail2ban-client set "$jail_name" dellogpath "$watched_log" >/dev/null 2>&1 || true
+            fi
+        done
+        if ! printf '%s\n' "${watched_logs[@]}" | grep -Fqx -- "$current_log"; then
+            # Newly created daily log: read records written since midnight.
+            fail2ban-client set "$jail_name" addlogpath "$current_log" >/dev/null 2>&1 || true
+        fi
+    fi
+    sleep 10
+done
+COMMUNIGATE_WATCHER
+                    if [ $? -ne 0 ] || ! chmod 755 "$watcher_script"; then
+                        echo "${colors[r]}Не удалось установить наблюдатель смены дневного лога.${colors[x]}"
+                        read -r -p "Нажмите Enter для продолжения..."
+                        continue
+                    fi
+                    cat > "$watcher_unit" <<'COMMUNIGATE_UNIT'
+[Unit]
+Description=Watch current CommuniGate Pro log for Fail2Ban
+After=fail2ban.service
+Wants=fail2ban.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/fail2ban-communigate-logwatch
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+COMMUNIGATE_UNIT
                 fi
 
                 if [ -n "$jail_port" ]; then
@@ -4415,7 +4427,11 @@ FAIL2BAN_SSHD_OVERRIDE
                         # Empty value overrides the file path inherited from jail.conf.
                         echo "logpath ="
                     elif [ -n "$jail_log" ]; then
-                        echo "logpath = $jail_log"
+                        if [ "$setup_communigate" -eq 1 ]; then
+                            echo "logpath = $jail_log tail"
+                        else
+                            echo "logpath = $jail_log"
+                        fi
                     fi
                     echo "backend = $jail_backend"
                     echo "maxretry = 5"
@@ -4435,6 +4451,13 @@ FAIL2BAN_SSHD_OVERRIDE
                             fail2ban-client status "$jail_name" >/dev/null 2>&1; then
                             echo "${colors[g]}Jail $jail_name активен.${colors[x]}"
                             fail2ban-client status "$jail_name"
+                            if [ "$setup_communigate" -eq 1 ]; then
+                                if systemctl daemon-reload && systemctl enable --now fail2ban-communigate-logwatch.service; then
+                                    echo "${colors[g]}Наблюдатель текущего дневного лога включён.${colors[x]}"
+                                else
+                                    echo "${colors[r]}Jail активен, но не удалось включить наблюдатель смены дневного лога.${colors[x]}"
+                                fi
+                            fi
                         else
                             echo "${colors[r]}Fail2Ban принял reload, но jail '$jail_name' не активен.${colors[x]}"
                             echo "${colors[y]}Проверьте фильтр и конфигурацию; текущие активные jail:${colors[x]}"
