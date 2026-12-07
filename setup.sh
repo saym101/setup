@@ -4099,11 +4099,9 @@ setup_fail2ban() {
     }
 
     remove_jail_section() {
-        local file="$1" jail="$2" backup temp
-        backup="${file}.bak_$(date +%Y%m%d%H%M%S)"
+        local file="$1" jail="$2" temp
         temp=$(mktemp "${file}.tmp.XXXXXX") || return 1
-        if ! cp -p "$file" "$backup" ||
-            ! awk -v target="[$jail]" '
+        if ! awk -v target="[$jail]" '
                 function trim(value) {
                     sub(/^[[:space:]]+/, "", value)
                     sub(/[[:space:]]+$/, "", value)
@@ -4121,7 +4119,7 @@ setup_fail2ban() {
         fi
         chmod --reference="$file" "$temp" &&
             mv -f "$temp" "$file" || { rm -f "$temp"; return 1; }
-        echo "$backup"
+        return 0
     }
 
     mkdir -p "$local_jail_d"
@@ -4528,9 +4526,9 @@ COMMUNIGATE_UNIT
                     IFS=$'\t' read -r del_file del_jail <<< "${all_rule_entries[$((del_choice - 1))]}"
                     echo "${colors[y]}Будет удалена только секция [$del_jail] из файла:${colors[x]}"
                     echo "$del_file"
-                    if confirm "${colors[r]}Продолжить? Резервная копия файла будет сохранена.${colors[x]}" "n"; then
-                        if backup_path=$(remove_jail_section "$del_file" "$del_jail"); then
-                            echo "${colors[g]}Секция удалена. Резервная копия: $backup_path${colors[x]}"
+                    if confirm "${colors[r]}Продолжить удаление?${colors[x]}" "n"; then
+                        if remove_jail_section "$del_file" "$del_jail"; then
+                            echo "${colors[g]}Секция [$del_jail] удалена.${colors[x]}"
                             if confirm "${colors[y]}Перезапустить Fail2Ban сейчас?${colors[x]}" "y"; then
                                 if systemctl restart fail2ban && systemctl is-active --quiet fail2ban; then
                                     echo "${colors[g]}Fail2Ban перезапущен.${colors[x]}"
@@ -4541,7 +4539,7 @@ COMMUNIGATE_UNIT
                                 fi
                             fi
                         else
-                            echo "${colors[r]}Не удалось удалить секцию. Исходный файл сохранён.${colors[x]}"
+                            echo "${colors[r]}Не удалось удалить секцию.${colors[x]}"
                         fi
                     else
                         echo "${colors[c]}Удаление отменено.${colors[x]}"
