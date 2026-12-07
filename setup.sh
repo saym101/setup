@@ -4230,6 +4230,7 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo "5) Ввести порт вручную"
                 read -r -p "Выберите вариант (1-5): " port_choice
                 local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling" setup_communigate=0 cg_service="" cg_choice="" cg_custom_type=""
+                local cg_filter_action="" cg_watcher_script_action="" cg_watcher_unit_action=""
                 case $port_choice in
                     # SSH may be logged to journald without /var/log/auth.log.
                     1) jail_name="sshd"; jail_filter="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
@@ -4322,6 +4323,7 @@ FAIL2BAN_SSHD_OVERRIDE
                     fi
                     local filter_file="/etc/fail2ban/filter.d/$jail_filter.conf" filter_temp
                     if [ ! -f "$filter_file" ]; then
+                        cg_filter_action="создан"
                         filter_temp=$(mktemp "${filter_file}.tmp.XXXXXX") || {
                             echo "${colors[r]}Не удалось создать временный файл фильтра CommuniGate.${colors[x]}"
                             read -r -p "Нажмите Enter для продолжения..."
@@ -4340,6 +4342,8 @@ FAIL2BAN_SSHD_OVERRIDE
                             continue
                         }
                         echo "${colors[g]}Создан фильтр $filter_file${colors[x]}"
+                    else
+                        cg_filter_action="уже существовал, используется"
                     fi
                 fi
 
@@ -4359,8 +4363,18 @@ FAIL2BAN_SSHD_OVERRIDE
                 if [ "$setup_communigate" -eq 1 ]; then
                     local watcher_script="/usr/local/sbin/fail2ban-communigate-logwatch"
                     local watcher_unit="/etc/systemd/system/fail2ban-communigate-logwatch.service"
-                    [ -f "$watcher_script" ] && backup_file "$watcher_script" >/dev/null
-                    [ -f "$watcher_unit" ] && backup_file "$watcher_unit" >/dev/null
+                    if [ -f "$watcher_script" ]; then
+                        backup_file "$watcher_script" >/dev/null
+                        cg_watcher_script_action="обновлён"
+                    else
+                        cg_watcher_script_action="создан"
+                    fi
+                    if [ -f "$watcher_unit" ]; then
+                        backup_file "$watcher_unit" >/dev/null
+                        cg_watcher_unit_action="обновлён"
+                    else
+                        cg_watcher_unit_action="создан"
+                    fi
                     cat > "$watcher_script" <<'COMMUNIGATE_WATCHER'
 #!/bin/bash
 log_dir="/var/CommuniGate/SystemLogs"
@@ -4473,6 +4487,13 @@ COMMUNIGATE_UNIT
                     echo "bantime = 10h"
                 } > "$rule_file"
                 echo "${colors[g]}Правило создано: $rule_file${colors[x]}"
+                if [ "$setup_communigate" -eq 1 ]; then
+                    echo "Дополнительные файлы обработки CommuniGate:"
+                    echo "  Фильтр ($cg_filter_action): /etc/fail2ban/filter.d/$jail_filter.conf"
+                    echo "  Скрипт переключения дневного лога ($cg_watcher_script_action): /usr/local/sbin/fail2ban-communigate-logwatch"
+                    echo "  Systemd-служба ($cg_watcher_unit_action): /etc/systemd/system/fail2ban-communigate-logwatch.service"
+                    echo "  Текущий дневной лог: $jail_log"
+                fi
                 echo ""
                 cat "$rule_file"
                 echo ""
