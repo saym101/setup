@@ -4132,7 +4132,7 @@ FAIL2BAN_SSHD_OVERRIDE
         echo "${colors[y]}=== Управление Fail2Ban ===${colors[x]}"
         echo "${colors[g]}Текущая версия: ${colors[r]}$fail2ban_version${colors[x]}"
         echo ""
-        echo "${colors[c]}Текущие активные правила:${colors[x]}"
+        echo "${colors[c]}Правила в файлах конфигурации:${colors[x]}"
         local has_rules=false
         if [ -f "$local_jail" ]; then
             local jail_ports
@@ -4154,6 +4154,19 @@ FAIL2BAN_SSHD_OVERRIDE
                 fi
             done
         fi
+        if [ -d "$local_jail_d" ]; then
+            local jail_id filter_id
+            for conf in "$local_jail_d"/*.conf; do
+                [ -f "$conf" ] || continue
+                jail_id=$(awk '/^\[.*\]$/ && $0 != "[DEFAULT]" {gsub(/^\[|\]$/, ""); print; exit}' "$conf")
+                [ -n "$jail_id" ] || continue
+                filter_id=$(awk -F= '/^[[:space:]]*filter[[:space:]]*=/ {sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}' "$conf")
+                [ -n "$filter_id" ] || filter_id="$jail_id"
+                if [ ! -f "/etc/fail2ban/filter.d/${filter_id}.conf" ]; then
+                    echo "  ! $conf: отсутствует фильтр /etc/fail2ban/filter.d/${filter_id}.conf"
+                fi
+            done
+        fi
         [ "$has_rules" = false ] && echo "  (нет правил)"
         echo ""
         echo "${colors[y]}Выберите действие:${colors[x]}"
@@ -4172,31 +4185,61 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo "3) Почта (25, 465, 587)"
                 echo "4) Ввести порт вручную"
                 read -r -p "Выберите вариант (1-4): " port_choice
-                local jail_name="" jail_port="" jail_log="" jail_backend="polling"
+                local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling"
                 case $port_choice in
                     # SSH may be logged to journald without /var/log/auth.log.
-                    1) jail_name="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
+                    1) jail_name="sshd"; jail_filter="sshd"; jail_port="$ssh_port"; jail_backend="systemd" ;;
                     2)
                         jail_name="webserver-auth"
                         jail_port="80,443"
                         # Определяем активный веб-сервер для правильного пути к логу
                         if command -v angie &>/dev/null; then
+                            jail_filter="nginx-http-auth"
                             jail_log="/var/log/angie/error.log"
                         elif command -v apache2 &>/dev/null; then
+                            jail_filter="apache-auth"
                             jail_log="/var/log/apache2/error.log"
                         else
+                            jail_filter=""
                             jail_log="/var/log/syslog"
                         fi
                         ;;
-                    3) jail_name="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
+                    3) jail_name="postfix"; jail_filter="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
                     4)
                         read -r -p "Введите имя правила (латиница, напр. myapp): " jail_name
                         [ -z "$jail_name" ] && jail_name="custom"
                         read -r -p "Введите порт(ы) через запятую: " jail_port
                         read -r -p "Путь к логу (напр. /var/log/syslog): " jail_log
                         [ -z "$jail_log" ] && jail_log="/var/log/syslog"
+                        read -r -p "Имя фильтра Fail2Ban (без .conf; по умолчанию имя правила): " jail_filter
+                        [ -z "$jail_filter" ] && jail_filter="$jail_name"
+                        jail_filter="${jail_filter%.conf}"
                         ;;
                 esac
+
+                if [ -z "$jail_name" ] || [ -z "$jail_filter" ] || [ -z "$jail_port" ]; then
+                    echo "${colors[r]}Не удалось определить имя правила, фильтр или порт.${colors[x]}"
+                    read -r -p "Нажмите Enter для продолжения..."
+                    continue
+                fi
+                if ! [[ "$jail_name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+                    ! [[ "$jail_filter" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                    echo "${colors[r]}Имя правила и фильтра должны содержать только латинские буквы, цифры, точку, дефис или подчёркивание.${colors[x]}"
+                    read -r -p "Нажмите Enter для продолжения..."
+                    continue
+                fi
+                if [ ! -f "/etc/fail2ban/filter.d/${jail_filter}.conf" ]; then
+                    echo "${colors[r]}Фильтр не найден: /etc/fail2ban/filter.d/${jail_filter}.conf${colors[x]}"
+                    echo "${colors[y]}Правило не создано. Создайте фильтр или укажите существующий.${colors[x]}"
+                    read -r -p "Нажмите Enter для продолжения..."
+                    continue
+                fi
+                if [ "$jail_backend" != "systemd" ] && ! compgen -G "$jail_log" >/dev/null; then
+                    echo "${colors[r]}Файл лога не найден: $jail_log${colors[x]}"
+                    echo "${colors[y]}Правило не создано. Укажите существующий лог или выберите backend systemd для журнала systemd.${colors[x]}"
+                    read -r -p "Нажмите Enter для продолжения..."
+                    continue
+                fi
 
                 if [ -n "$jail_port" ]; then
                     local conflicts
@@ -4244,6 +4287,7 @@ FAIL2BAN_SSHD_OVERRIDE
                 {
                     echo "[${jail_name}]"
                     echo "enabled = true"
+                    echo "filter = $jail_filter"
                     echo "port = $jail_port"
                     if [ "$jail_backend" = "systemd" ]; then
                         # Empty value overrides the file path inherited from jail.conf.
@@ -4261,13 +4305,19 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo ""
 
                 if confirm "${colors[y]}Применить и перезапустить fail2ban?${colors[x]}" "y"; then
-                    fail2ban-client reload
-                    sleep 3
-                    if systemctl is-active --quiet fail2ban; then
-                        echo "${colors[y]}Fail2ban перезапущен.${colors[x]}"
-                        fail2ban-client status 2>/dev/null || echo "${colors[c]}Статус недоступен.${colors[x]}"
+                    if ! fail2ban-client reload; then
+                        echo "${colors[r]}Не удалось перечитать конфигурацию Fail2Ban.${colors[x]}"
                     else
-                        echo "${colors[r]}Ошибка запуска.${colors[x]}"
+                        sleep 2
+                        if systemctl is-active --quiet fail2ban &&
+                            fail2ban-client status "$jail_name" >/dev/null 2>&1; then
+                            echo "${colors[g]}Jail $jail_name активен.${colors[x]}"
+                            fail2ban-client status "$jail_name"
+                        else
+                            echo "${colors[r]}Fail2Ban принял reload, но jail '$jail_name' не активен.${colors[x]}"
+                            echo "${colors[y]}Проверьте фильтр и конфигурацию; текущие активные jail:${colors[x]}"
+                            fail2ban-client status 2>/dev/null || true
+                        fi
                     fi
                 else
                     echo "${colors[r]}Конфигурация не применена.${colors[x]}"
