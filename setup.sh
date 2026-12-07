@@ -4081,6 +4081,49 @@ setup_fail2ban() {
         echo "$found_file"
     }
 
+
+    # Пользовательские jail-секции. Пакетные defaults и общие [DEFAULT] не предлагаем удалять.
+    list_custom_jail_sections() {
+        local file
+        while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            case "$(basename "$file")" in defaults*.conf) continue ;; esac
+            awk '/^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+                section = $0
+                gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", section)
+                if (section != "DEFAULT" && section != "") print section
+            }' "$file" | while IFS= read -r section; do
+                printf '%s\t%s\n' "$file" "$section"
+            done
+        done < <(printf '%s\n' "$local_jail" "$local_jail_d"/*.conf)
+    }
+
+    remove_jail_section() {
+        local file="$1" jail="$2" backup temp
+        backup="${file}.bak_$(date +%Y%m%d%H%M%S)"
+        temp=$(mktemp "${file}.tmp.XXXXXX") || return 1
+        if ! cp -p "$file" "$backup" ||
+            ! awk -v target="[$jail]" '
+                function trim(value) {
+                    sub(/^[[:space:]]+/, "", value)
+                    sub(/[[:space:]]+$/, "", value)
+                    return value
+                }
+                /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+                    skip = (trim($0) == target)
+                    if (skip) { removed = 1; next }
+                }
+                !skip { print }
+                END { if (!removed) exit 3 }
+            ' "$file" > "$temp"; then
+            rm -f "$temp"
+            return 1
+        fi
+        chmod --reference="$file" "$temp" &&
+            mv -f "$temp" "$file" || { rm -f "$temp"; return 1; }
+        echo "$backup"
+    }
+
     mkdir -p "$local_jail_d"
 
     if [ ! -f "$local_jail" ]; then
@@ -4172,7 +4215,9 @@ FAIL2BAN_SSHD_OVERRIDE
         echo "${colors[y]}Выберите действие:${colors[x]}"
         echo "1) Добавить новое правило для порта/сервиса"
         echo "2) Удалить правило"
-        echo "3) Выйти в главное меню"
+        echo "3) Перезапустить Fail2Ban"
+        echo "4) Просмотреть журнал jail"
+        echo "5) Выйти в главное меню"
         echo ""
         read -r -p "Ваш выбор: " action_choice
 
@@ -4324,56 +4369,96 @@ FAIL2BAN_SSHD_OVERRIDE
                 fi
                 read -r -p "Нажмите Enter для продолжения..."
                 ;;
+
             2)
-                local all_conf_files=()
-                [ -f "$local_jail" ] && all_conf_files+=("$local_jail")
-                if [ -d "$local_jail_d" ]; then
-                    for conf in "$local_jail_d"/*.conf; do
-                        [ -f "$conf" ] && all_conf_files+=("$conf")
-                    done
-                fi
-                if [ "${#all_conf_files[@]}" -eq 0 ]; then
-                    echo "${colors[r]}Нет правил для удаления.${colors[x]}"
+                local all_rule_entries=()
+                mapfile -t all_rule_entries < <(list_custom_jail_sections)
+                if [ "${#all_rule_entries[@]}" -eq 0 ]; then
+                    echo "${colors[r]}Пользовательские jail-правила не найдены.${colors[x]}"
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
                 fi
                 echo ""
-                echo "${colors[c]}Выберите файл для удаления:${colors[x]}"
-                for i in "${!all_conf_files[@]}"; do
-                    echo "  $((i + 1))) ${all_conf_files[$i]}"
+                echo "${colors[c]}Выберите пользовательское правило для удаления:${colors[x]}"
+                local entry_file entry_jail
+                for i in "${!all_rule_entries[@]}"; do
+                    IFS=$'\t' read -r entry_file entry_jail <<< "${all_rule_entries[$i]}"
+                    echo "  $((i + 1))) $entry_file [$entry_jail]"
                 done
                 echo "  0) Отмена"
-                echo ""
                 read -r -p "Введите номер: " del_choice
-                if [[ "$del_choice" =~ ^[0-9]+$ ]] && [ "$del_choice" -ge 1 ] && [ "$del_choice" -le "${#all_conf_files[@]}" ]; then
-                    local del_index=$((del_choice - 1))
-                    local del_file="${all_conf_files[$del_index]}"
-                    if [ -f "$del_file" ]; then
-                        echo ""
-                        echo "${colors[r]}Содержимое файла:${colors[x]}"
-                        echo "---------------------------------"
-                        cat "$del_file"
-                        echo "---------------------------------"
-                        echo ""
-                        if confirm "${colors[r]}Удалить этот файл?${colors[x]}" "n"; then
-                            cp "$del_file" "${del_file}_${DATE}.deleted"
-                            rm "$del_file"
-                            echo "${colors[g]}Файл удалён (бэкап сохранён).${colors[x]}"
-                            if confirm "${colors[y]}Перезапустить fail2ban?${colors[x]}" "y"; then
-                                systemctl restart fail2ban
-                                sleep 3
-                                systemctl is-active --quiet fail2ban && echo "${colors[y]}Fail2ban перезапущен.${colors[x]}"
+                if [[ "$del_choice" =~ ^[0-9]+$ ]] && [ "$del_choice" -ge 1 ] && [ "$del_choice" -le "${#all_rule_entries[@]}" ]; then
+                    IFS=$'\t' read -r del_file del_jail <<< "${all_rule_entries[$((del_choice - 1))]}"
+                    echo "${colors[y]}Будет удалена только секция [$del_jail] из файла:${colors[x]}"
+                    echo "$del_file"
+                    if confirm "${colors[r]}Продолжить? Резервная копия файла будет сохранена.${colors[x]}" "n"; then
+                        if backup_path=$(remove_jail_section "$del_file" "$del_jail"); then
+                            echo "${colors[g]}Секция удалена. Резервная копия: $backup_path${colors[x]}"
+                            if confirm "${colors[y]}Перезапустить Fail2Ban сейчас?${colors[x]}" "y"; then
+                                if systemctl restart fail2ban && systemctl is-active --quiet fail2ban; then
+                                    echo "${colors[g]}Fail2Ban перезапущен.${colors[x]}"
+                                    fail2ban-client status 2>/dev/null || true
+                                else
+                                    echo "${colors[r]}Не удалось перезапустить Fail2Ban; проверьте конфигурацию.${colors[x]}"
+                                    journalctl -u fail2ban -n 20 --no-pager
+                                fi
                             fi
                         else
-                            echo "${colors[c]}Удаление отменено.${colors[x]}"
+                            echo "${colors[r]}Не удалось удалить секцию. Исходный файл сохранён.${colors[x]}"
                         fi
+                    else
+                        echo "${colors[c]}Удаление отменено.${colors[x]}"
                     fi
                 else
-                    echo "${colors[r]}Неверный номер.${colors[x]}"
+                    echo "${colors[c]}Удаление отменено или указан неверный номер.${colors[x]}"
                 fi
                 read -r -p "Нажмите Enter для продолжения..."
                 ;;
             3)
+                if systemctl restart fail2ban && systemctl is-active --quiet fail2ban; then
+                    echo "${colors[g]}Fail2Ban перезапущен.${colors[x]}"
+                    fail2ban-client status 2>/dev/null || true
+                else
+                    echo "${colors[r]}Не удалось перезапустить Fail2Ban.${colors[x]}"
+                    journalctl -u fail2ban -n 20 --no-pager
+                fi
+                read -r -p "Нажмите Enter для продолжения..."
+                ;;
+            4)
+                local status_output jail_list active_jails=() selected_jail jail_log_lines
+                status_output=$(fail2ban-client status 2>/dev/null)
+                jail_list=$(printf '%s\n' "$status_output" | sed -n 's/^[[:space:]]*Jail list:[[:space:]]*//p' | tr -d ' ')
+                if [ -z "$jail_list" ]; then
+                    echo "${colors[y]}Нет активных jail для просмотра.${colors[x]}"
+                    read -r -p "Нажмите Enter для продолжения..."
+                    continue
+                fi
+                IFS=',' read -r -a active_jails <<< "$jail_list"
+                echo ""
+                echo "${colors[c]}Активные jail:${colors[x]}"
+                for i in "${!active_jails[@]}"; do
+                    echo "  $((i + 1))) ${active_jails[$i]}"
+                done
+                echo "  0) Отмена"
+                read -r -p "Выберите jail: " jail_choice
+                if [[ "$jail_choice" =~ ^[0-9]+$ ]] && [ "$jail_choice" -ge 1 ] && [ "$jail_choice" -le "${#active_jails[@]}" ]; then
+                    selected_jail="${active_jails[$((jail_choice - 1))]}"
+                    echo "${colors[y]}Последние события Fail2Ban для [$selected_jail]:${colors[x]}"
+                    jail_log_lines=$(journalctl -u fail2ban --no-pager -n 500 2>/dev/null | grep -F "[$selected_jail]" | tail -n 50)
+                    if [ -n "$jail_log_lines" ]; then
+                        printf '%s\n' "$jail_log_lines"
+                    elif [ -r /var/log/fail2ban.log ]; then
+                        grep -F "[$selected_jail]" /var/log/fail2ban.log | tail -n 50 ||
+                            echo "${colors[y]}В журнале пока нет записей для этого jail.${colors[x]}"
+                    else
+                        echo "${colors[y]}Записи этого jail в журнале Fail2Ban не найдены.${colors[x]}"
+                    fi
+                else
+                    echo "${colors[c]}Просмотр отменён.${colors[x]}"
+                fi
+                read -r -p "Нажмите Enter для продолжения..."
+                ;;
+            5)
                 echo "${colors[g]}Выход в главное меню.${colors[x]}"
                 break
                 ;;
