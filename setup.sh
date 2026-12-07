@@ -4295,6 +4295,10 @@ FAIL2BAN_SSHD_OVERRIDE
                         *)
                             echo "${colors[y]}Присланные записи относятся к SMTP/IMAP. С портом $jail_port Fail2Ban блокировал бы только этот порт, а не SMTP/IMAP.${colors[x]}"
                             echo "Для блокировки этих попыток укажи реальные порты SMTP/IMAP сервера (обычно 25,465,587,143,993); 8011 добавляй только если нужно закрывать его для тех же IP."
+                            if ! confirm "Продолжить с портами $jail_port?" "n"; then
+                                read -r -p "Нажмите Enter для продолжения..."
+                                continue
+                            fi
                             ;;
                     esac
                     if [ ! -f /etc/fail2ban/filter.d/communigate-pro.conf ]; then
