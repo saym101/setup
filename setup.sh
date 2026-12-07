@@ -4098,6 +4098,22 @@ setup_fail2ban() {
         done < <(printf '%s\n' "$local_jail" "$local_jail_d"/*.conf)
     }
 
+    jail_section_value() {
+        local file="$1" jail="$2" key="$3"
+        awk -v target="[$jail]" -v key="$key" '
+            /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+                in_section = ($0 == target)
+                next
+            }
+            in_section && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+                sub(/^[^=]*=[[:space:]]*/, "")
+                sub(/[[:space:]]+#.*$/, "")
+                print
+                exit
+            }
+        ' "$file"
+    }
+
     remove_jail_section() {
         local file="$1" jail="$2" temp
         temp=$(mktemp "${file}.tmp.XXXXXX") || return 1
@@ -4215,7 +4231,8 @@ FAIL2BAN_SSHD_OVERRIDE
         echo "2) Удалить правило"
         echo "3) Перезапустить Fail2Ban"
         echo "4) Просмотреть журнал jail"
-        echo "5) Выйти в главное меню"
+        echo "5) Проверить настройки CommuniGate"
+        echo "6) Выйти в главное меню"
         echo ""
         read -r -p "Ваш выбор: " action_choice
 
@@ -4635,6 +4652,80 @@ COMMUNIGATE_UNIT
                 read -r -p "Нажмите Enter для продолжения..."
                 ;;
             5)
+                local all_rule_entries=() entry_file entry_jail cg_found=0 cg_today_log="/var/CommuniGate/SystemLogs/$(date +%F).log"
+                local cg_filter cg_port cg_logpath cg_backend cg_enabled cg_status cg_monitored cg_monitored_paths cg_stale_paths cg_watcher_enabled
+                mapfile -t all_rule_entries < <(list_custom_jail_sections)
+                echo ""
+                echo "${colors[c]}Проверка правил CommuniGate:${colors[x]}"
+                for i in "${!all_rule_entries[@]}"; do
+                    IFS=$'\t' read -r entry_file entry_jail <<< "${all_rule_entries[$i]}"
+                    case "$entry_jail" in
+                        communigate-httpa-*|communigate-httpu-*|communigate-webadmin) ;;
+                        *) continue ;;
+                    esac
+                    cg_found=1
+                    cg_filter=$(jail_section_value "$entry_file" "$entry_jail" filter)
+                    cg_port=$(jail_section_value "$entry_file" "$entry_jail" port)
+                    cg_logpath=$(jail_section_value "$entry_file" "$entry_jail" logpath)
+                    cg_backend=$(jail_section_value "$entry_file" "$entry_jail" backend)
+                    cg_enabled=$(jail_section_value "$entry_file" "$entry_jail" enabled)
+                    echo ""
+                    echo "Jail: [$entry_jail]"
+                    echo "  Конфигурация: $entry_file"
+                    echo "  Включён в конфиге: ${cg_enabled:-не указано}"
+                    echo "  Порт: ${cg_port:-не указан}"
+                    echo "  Фильтр: ${cg_filter:-не указан}"
+                    echo "  Backend: ${cg_backend:-не указан}"
+                    echo "  Logpath в конфиге: ${cg_logpath:-не указан}"
+                    if [ -n "$cg_filter" ] && [ -f "/etc/fail2ban/filter.d/${cg_filter}.conf" ]; then
+                        echo "  Файл фильтра: /etc/fail2ban/filter.d/${cg_filter}.conf (найден)"
+                    else
+                        echo "  ${colors[r]}Файл фильтра отсутствует.${colors[x]}"
+                    fi
+                    if [[ "$cg_logpath" == "$cg_today_log"* ]]; then
+                        echo "  Дневной лог: $cg_today_log $( [ -f "$cg_today_log" ] && echo '(существует)' || echo '(не найден)' )"
+                    else
+                        echo "  ${colors[y]}Ожидаемый дневной лог сегодня: $cg_today_log${colors[x]}"
+                    fi
+
+                    if cg_status=$(fail2ban-client status "$entry_jail" 2>&1); then
+                        echo "  Статус jail: активен"
+                        printf '%s\n' "$cg_status" | sed 's/^/    /'
+                        cg_monitored=$(fail2ban-client get "$entry_jail" logpath 2>&1 || true)
+                        cg_monitored_paths=$(printf '%s\n' "$cg_monitored" | grep -oE '/var/CommuniGate/SystemLogs/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log' | sort -u)
+                        echo "  Логи, которые сейчас видит Fail2Ban:"
+                        if [ -n "$cg_monitored_paths" ]; then
+                            while IFS= read -r cg_path; do echo "    $cg_path"; done <<< "$cg_monitored_paths"
+                        else
+                            echo "    Не удалось определить по ответу fail2ban-client:"
+                            printf '    %s\n' "$cg_monitored"
+                        fi
+                        if printf '%s\n' "$cg_monitored_paths" | grep -Fqx -- "$cg_today_log"; then
+                            echo "  ${colors[g]}Проверка: Fail2Ban наблюдает текущий дневной лог.${colors[x]}"
+                        else
+                            echo "  ${colors[r]}Проверка: текущий дневной лог не найден среди активных путей jail.${colors[x]}"
+                        fi
+                        cg_stale_paths=$(printf '%s\n' "$cg_monitored_paths" | grep -E '^/var/CommuniGate/SystemLogs/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log$' | grep -vF -- "$cg_today_log" || true)
+                        if [ -n "$cg_stale_paths" ]; then
+                            echo "  ${colors[r]}ВНИМАНИЕ: jail также отслеживает другой дневной лог.${colors[x]}"
+                        fi
+                    else
+                        echo "  ${colors[r]}Статус jail: не активен или не загружен.${colors[x]}"
+                        printf '  %s\n' "$cg_status"
+                    fi
+                done
+                if [ "$cg_found" -eq 0 ]; then
+                    echo "  Правила CommuniGate не найдены в пользовательских конфигурациях."
+                fi
+                cg_status="не активен"
+                systemctl is-active --quiet fail2ban-communigate-logwatch.service && cg_status="активен"
+                cg_watcher_enabled=$(systemctl is-enabled fail2ban-communigate-logwatch.service 2>/dev/null || echo "не включён")
+                echo "Watcher: $cg_status, автозапуск: $cg_watcher_enabled"
+                echo "Скрипт watcher: /usr/local/sbin/fail2ban-communigate-logwatch"
+                echo "Unit: /etc/systemd/system/fail2ban-communigate-logwatch.service"
+                read -r -p "Нажмите Enter для продолжения..."
+                ;;
+            6)
                 echo "${colors[g]}Выход в главное меню.${colors[x]}"
                 break
                 ;;
