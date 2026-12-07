@@ -4281,16 +4281,29 @@ FAIL2BAN_SSHD_OVERRIDE
                 fi
 
 
+
                 if [ "$jail_filter" = "communigate-pro" ] || [ "$jail_filter" = "communigate-httpa" ]; then
-                    case "$jail_log" in
-                        /var/CommuniGate/SystemLogs/*/*) ;;
-                        *)
-                            echo "${colors[r]}Для фильтра CommuniGate укажи supplementary Login/Logout log под /var/CommuniGate/SystemLogs/, а не /var/log/syslog.${colors[x]}"
-                            echo "Найти точный файл: grep -R -l -E '01[[:space:]]+failure[[:space:]]' /var/CommuniGate/SystemLogs"
-                            read -r -p "Нажмите Enter для продолжения..."
-                            continue
-                            ;;
-                    esac
+                    if [ "$jail_filter" = "communigate-httpa" ]; then
+                        case "$jail_log" in
+                            /var/CommuniGate/SystemLogs/*.log) ;;
+                            *)
+                                echo "${colors[r]}Для HTTPA фильтра укажи основной дневной лог CommuniGate под /var/CommuniGate/SystemLogs/, а не /var/log/syslog.${colors[x]}"
+                                echo "Найти лог с отказами: grep -R -l -E 'HTTPA-[0-9]+.*failed to login as' /var/CommuniGate/SystemLogs"
+                                read -r -p "Нажмите Enter для продолжения..."
+                                continue
+                                ;;
+                        esac
+                    else
+                        case "$jail_log" in
+                            /var/CommuniGate/SystemLogs/*/*) ;;
+                            *)
+                                echo "${colors[r]}Для общего фильтра CommuniGate укажи supplementary Login/Logout log под /var/CommuniGate/SystemLogs/.${colors[x]}"
+                                echo "Найти точный файл: grep -R -l -E '01[[:space:]]+failure[[:space:]]' /var/CommuniGate/SystemLogs"
+                                read -r -p "Нажмите Enter для продолжения..."
+                                continue
+                                ;;
+                        esac
+                    fi
 
                     if [ "$jail_filter" = "communigate-pro" ]; then
                         local cg_ports=",$(printf '%s' "$jail_port" | tr -d '[:space:]'),"
@@ -4315,13 +4328,13 @@ FAIL2BAN_SSHD_OVERRIDE
                             continue
                         }
                         if [ "$jail_filter" = "communigate-httpa" ]; then
-                            filter_regex='^\s*01 failure \S+\s+\[<HOST>\]:\d+\s+HTTPA\s+\S+$'
+                            filter_regex='^\s*\d+\s+HTTPA-\d+\(\[<HOST>\]:\d+\)\s+failed to login as .+\. Error Code=.*$'
                         else
                             filter_regex='^\s*01 failure \S+\s+\[<HOST>\]:\d+\s+\S+\s+\S+$'
                         fi
                         {
                             printf '%s\n' '[Definition]'
-                            printf '%s\n' '# CommuniGate supplementary Login/Logout log: hh:mm:ss.mmm 01 failure account [IP]:port service method'
+                            printf '%s\n' '# CommuniGate auth log with hh:mm:ss.mmm timestamps'
                             printf '%s\n' 'datepattern = ^%%H:%%M:%%S\.%%f'
                             printf 'failregex = %s\n' "$filter_regex"
                             printf '%s\n' 'ignoreregex ='
