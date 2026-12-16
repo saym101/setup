@@ -1,0 +1,662 @@
+# --- Просмотр и удаление правил ---
+
+ufw_delete_rule() {
+    local num rule_line
+    while true; do
+        echo
+        ufw status numbered
+        echo
+        read -r -p "Номер правила для удаления (Enter — назад): " num
+        [ -z "$num" ] && return
+        if [[ ! "$num" =~ ^[0-9]+$ ]]; then
+            echo "${colors[r]}Некорректный номер.${colors[x]}"
+            continue
+        fi
+        rule_line=$(ufw status numbered | grep -E "^\[[[:space:]]*${num}\]")
+        if [ -z "$rule_line" ]; then
+            echo "${colors[r]}Правило не найдено.${colors[x]}"
+            continue
+        fi
+        echo "${colors[y]}Выбрано: $rule_line${colors[x]}"
+
+        if echo "$rule_line" | grep -qE "(^|[^0-9])${ssh_port}(/tcp|/udp|[^0-9]|$)"; then
+            echo "${colors[r]}ВНИМАНИЕ: правило относится к настроенному SSH-порту ($ssh_port).${colors[x]}"
+        fi
+        if [ -n "$ssh_session_port" ] && echo "$rule_line" | grep -qE "(^|[^0-9])${ssh_session_port}([^0-9]|$)"; then
+            echo "${colors[r]}ВНИМАНИЕ: правило относится к порту текущей SSH-сессии ($ssh_session_port).${colors[x]}"
+        fi
+        if [ -n "$ssh_client_ip" ] && echo "$rule_line" | grep -qF "$ssh_client_ip"; then
+            echo "${colors[r]}ВНИМАНИЕ: правило разрешает IP текущего SSH-клиента ($ssh_client_ip).${colors[x]}"
+        fi
+
+        if confirm_dangerous "Удалить правило номер $num?"; then
+            ufw_run "Правило удалено." "Не удалось удалить правило." ufw --force delete "$num"
+        else
+            echo "${colors[c]}Отменено.${colors[x]}"
+        fi
+    done
+}
+
+# --- Правила портов ---
+ufw_allow_port() {
+    local port="$1" proto="$2" comment="$3" cmd
+    cmd=(ufw allow "${port}/${proto}")
+    [ -n "$comment" ] && cmd+=(comment "$comment")
+    ufw_run "Разрешён порт ${port}/${proto}" "Не удалось разрешить порт ${port}/${proto}" "${cmd[@]}"
+}
+
+ufw_deny_port() {
+    local port="$1" proto="$2" comment="$3" cmd
+    cmd=(ufw deny "${port}/${proto}")
+    [ -n "$comment" ] && cmd+=(comment "$comment")
+    ufw_run "Запрещён порт ${port}/${proto}" "Не удалось запретить порт ${port}/${proto}" "${cmd[@]}"
+}
+
+ufw_allow_port_range() {
+    ufw_run "Разрешён диапазон ${1}/${2}" "Не удалось разрешить диапазон ${1}/${2}" ufw allow "${1}/${2}"
+}
+
+ufw_deny_port_range() {
+    ufw_run "Запрещён диапазон ${1}/${2}" "Не удалось запретить диапазон ${1}/${2}" ufw deny "${1}/${2}"
+}
+
+ufw_limit_port() {
+    ufw_run "Порт ${1}/${2} ограничен (limit)" "Не удалось применить limit к ${1}/${2}" ufw limit "${1}/${2}"
+}
+
+ufw_ports_menu() {
+    local c port range proto comment
+    while true; do
+        echo
+        echo "${colors[g]}=== Правила портов ===${colors[x]}"
+        echo "1. Разрешить порт"
+        echo "2. Запретить порт"
+        echo "3. Разрешить диапазон"
+        echo "4. Запретить диапазон"
+        echo "5. Удалить правило"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1)
+                read -r -p "Порт (1-65535): " port
+                if validate_port "$port"; then
+                    proto=$(ufw_select_protocol)
+                    read -r -p "Комментарий (можно пусто): " comment
+                    if [ "$proto" = "tcp+udp" ]; then
+                        ufw_allow_port "$port" tcp "$comment"
+                        ufw_allow_port "$port" udp "$comment"
+                    else
+                        ufw_allow_port "$port" "$proto" "$comment"
+                    fi
+                else
+                    echo "${colors[r]}Некорректный порт.${colors[x]}"
+                fi
+                ;;
+            2)
+                read -r -p "Порт (1-65535): " port
+                if validate_port "$port"; then
+                    if [ "$port" = "$ssh_port" ]; then
+                        echo "${colors[r]}ВНИМАНИЕ: это настроенный SSH-порт ($ssh_port). Запрет заблокирует доступ по SSH.${colors[x]}"
+                        confirm_dangerous "Всё равно запретить порт $port?" || { pause_menu; continue; }
+                    fi
+                    proto=$(ufw_select_protocol)
+                    read -r -p "Комментарий (можно пусто): " comment
+                    if [ "$proto" = "tcp+udp" ]; then
+                        ufw_deny_port "$port" tcp "$comment"
+                        ufw_deny_port "$port" udp "$comment"
+                    else
+                        ufw_deny_port "$port" "$proto" "$comment"
+                    fi
+                else
+                    echo "${colors[r]}Некорректный порт.${colors[x]}"
+                fi
+                ;;
+            3)
+                read -r -p "Диапазон (напр. 6000:6010): " range
+                proto=$(ufw_select_protocol)
+                if [ "$proto" = "tcp+udp" ]; then
+                    ufw_allow_port_range "$range" tcp
+                    ufw_allow_port_range "$range" udp
+                else
+                    ufw_allow_port_range "$range" "$proto"
+                fi
+                ;;
+            4)
+                read -r -p "Диапазон (напр. 6000:6010): " range
+                proto=$(ufw_select_protocol)
+                if [ "$proto" = "tcp+udp" ]; then
+                    ufw_deny_port_range "$range" tcp
+                    ufw_deny_port_range "$range" udp
+                else
+                    ufw_deny_port_range "$range" "$proto"
+                fi
+                ;;
+            5) ufw_delete_rule ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+# --- IP и подсети ---
+ufw_allow_ip() { ufw_run "Разрешён IP $1" "Не удалось разрешить IP $1" ufw allow from "$1"; }
+ufw_deny_ip() { ufw_run "Заблокирован IP $1" "Не удалось заблокировать IP $1" ufw deny from "$1"; }
+ufw_allow_subnet() { ufw_run "Разрешена подсеть $1" "Не удалось разрешить подсеть $1" ufw allow from "$1"; }
+ufw_deny_subnet() { ufw_run "Заблокирована подсеть $1" "Не удалось заблокировать подсеть $1" ufw deny from "$1"; }
+
+ufw_ip_to_port() {
+    local action="$1" ip="$2" port="$3" proto="$4"
+    ufw_run "Правило добавлено: $action from $ip to any port $port/$proto" "Не удалось добавить правило" \
+        ufw "$action" from "$ip" to any port "$port" proto "$proto"
+}
+
+ufw_subnet_to_port() {
+    local action="$1" subnet="$2" port="$3" proto="$4"
+    ufw_run "Правило добавлено: $action from $subnet to any port $port/$proto" "Не удалось добавить правило" \
+        ufw "$action" from "$subnet" to any port "$port" proto "$proto"
+}
+
+ufw_ip_menu() {
+    local c ip sn port proto
+    while true; do
+        echo
+        echo "${colors[g]}=== Правила IP / подсетей ===${colors[x]}"
+        echo "1. Разрешить IP"
+        echo "2. Заблокировать IP"
+        echo "3. Разрешить подсеть"
+        echo "4. Заблокировать подсеть"
+        echo "5. Разрешить IP -> порт"
+        echo "6. Заблокировать IP -> порт"
+        echo "7. Разрешить подсеть -> порт"
+        echo "8. Заблокировать подсеть -> порт"
+        echo "9. Удалить правило"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) read -r -p "IP: " ip; { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_allow_ip "$ip" || echo "${colors[r]}Некорректный IP.${colors[x]}" ;;
+            2)
+                read -r -p "IP: " ip
+                if { validate_ipv4 "$ip" || validate_ipv6 "$ip"; }; then
+                    if [ -n "$ssh_client_ip" ] && [ "$ip" = "$ssh_client_ip" ]; then
+                        echo "${colors[r]}ВНИМАНИЕ: это IP текущего SSH-клиента ($ssh_client_ip). Блокировка разорвёт вашу сессию.${colors[x]}"
+                        confirm_dangerous "Всё равно заблокировать IP $ip?" && ufw_deny_ip "$ip"
+                    else
+                        ufw_deny_ip "$ip"
+                    fi
+                else
+                    echo "${colors[r]}Некорректный IP.${colors[x]}"
+                fi
+                ;;
+            3) read -r -p "Подсеть (CIDR): " sn; validate_cidr "$sn" && ufw_allow_subnet "$sn" || echo "${colors[r]}Некорректная подсеть.${colors[x]}" ;;
+            4) read -r -p "Подсеть (CIDR): " sn; validate_cidr "$sn" && ufw_deny_subnet "$sn" || echo "${colors[r]}Некорректная подсеть.${colors[x]}" ;;
+            5)
+                read -r -p "IP: " ip; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
+                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && ufw_ip_to_port allow "$ip" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+                ;;
+            6)
+                read -r -p "IP: " ip; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
+                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && ufw_ip_to_port deny "$ip" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+                ;;
+            7)
+                read -r -p "Подсеть (CIDR): " sn; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
+                validate_cidr "$sn" && validate_port "$port" && ufw_subnet_to_port allow "$sn" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+                ;;
+            8)
+                read -r -p "Подсеть (CIDR): " sn; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
+                validate_cidr "$sn" && validate_port "$port" && ufw_subnet_to_port deny "$sn" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+                ;;
+            9) ufw_delete_rule ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Правила интерфейсов ---
+ufw_interface_rule() {
+    local action="$1" direction="$2" iface="$3"
+    if [ "$direction" = "in" ]; then
+        ufw_run "Правило добавлено: $action in on $iface" "Не удалось добавить правило" ufw "$action" in on "$iface"
+    else
+        ufw_run "Правило добавлено: $action out on $iface" "Не удалось добавить правило" ufw "$action" out on "$iface"
+    fi
+}
+
+ufw_interface_menu() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Правила интерфейсов ===${colors[x]}"
+        echo "1. Allow IN on interface"
+        echo "2. Deny IN on interface"
+        echo "3. Allow OUT on interface"
+        echo "4. Deny OUT on interface"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) network_select_interface && ufw_interface_rule allow in "$NET_SELECTED_IFACE" ;;
+            2) network_select_interface && ufw_interface_rule deny in "$NET_SELECTED_IFACE" ;;
+            3) network_select_interface && ufw_interface_rule allow out "$NET_SELECTED_IFACE" ;;
+            4) network_select_interface && ufw_interface_rule deny out "$NET_SELECTED_IFACE" ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Исходящий трафик ---
+ufw_outgoing_menu() {
+    local c port ip proto
+    while true; do
+        echo
+        echo "${colors[g]}=== Исходящий трафик ===${colors[x]}"
+        echo "1. Разрешить исходящий порт"
+        echo "2. Запретить исходящий порт"
+        echo "3. Разрешить соединения к IP"
+        echo "4. Запретить соединения к IP"
+        echo "5. IP + destination port"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1)
+                read -r -p "Порт: " port
+                proto=$(ufw_select_protocol)
+                validate_port "$port" && ufw_run "Разрешён исходящий порт $port/$proto" "Ошибка" ufw allow out "${port}/${proto}"
+                ;;
+            2)
+                read -r -p "Порт: " port
+                proto=$(ufw_select_protocol)
+                echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов (обновления, DNS и т.д.).${colors[x]}"
+                confirm "Продолжить?" "n" || { pause_menu; continue; }
+                validate_port "$port" && ufw_run "Запрещён исходящий порт $port/$proto" "Ошибка" ufw deny out "${port}/${proto}"
+                ;;
+            3)
+                read -r -p "IP назначения: " ip
+                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_run "Разрешены исходящие к $ip" "Ошибка" ufw allow out to "$ip"
+                ;;
+            4)
+                read -r -p "IP назначения: " ip
+                echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов.${colors[x]}"
+                confirm "Продолжить?" "n" || { pause_menu; continue; }
+                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_run "Запрещены исходящие к $ip" "Ошибка" ufw deny out to "$ip"
+                ;;
+            5)
+                read -r -p "IP назначения: " ip
+                read -r -p "Порт назначения: " port
+                proto=$(ufw_select_protocol)
+                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && \
+                    ufw_run "Разрешено: to $ip port $port/$proto" "Ошибка" ufw allow out to "$ip" port "$port" proto "$proto"
+                ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Routed / Forward ---
+ufw_route_rule() {
+    local action="$1" src dst iface_in iface_out port cmd
+    read -r -p "Source (CIDR, можно пусто = any): " src
+    read -r -p "Destination (CIDR, можно пусто = any): " dst
+    network_select_interface; iface_in="$NET_SELECTED_IFACE"
+    read -r -p "Out interface (можно пусто): " iface_out
+    read -r -p "Порт (можно пусто): " port
+
+    if [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" != "1" ]; then
+        echo "${colors[y]}IP forwarding сейчас отключён. Routed-правила UFW не будут иметь эффекта, пока forwarding не включён.${colors[x]}"
+        confirm_dangerous "Включить net.ipv4.ip_forward?" && sysctl -w net.ipv4.ip_forward=1
+    fi
+
+    cmd=(ufw route "$action")
+    [ -n "$src" ] && cmd+=(from "$src")
+    [ -n "$dst" ] && cmd+=(to "$dst")
+    [ -n "$iface_in" ] && cmd+=(in on "$iface_in")
+    [ -n "$iface_out" ] && cmd+=(out on "$iface_out")
+    [ -n "$port" ] && cmd+=(port "$port")
+
+    echo "${colors[y]}Будет выполнено: ${cmd[*]}${colors[x]}"
+    confirm "Продолжить?" "y" || return
+    ufw_run "Routed-правило добавлено." "Ошибка добавления routed-правила." "${cmd[@]}"
+}
+
+ufw_routed_menu() {
+    local c in_if out_if
+    while true; do
+        echo
+        echo "${colors[g]}=== Routed / Forward ===${colors[x]}"
+        ufw status verbose | grep -i routed
+        echo "1. Показать routed policy"
+        echo "2. Allow route"
+        echo "3. Deny route"
+        echo "4. Правило interface -> interface"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ufw status verbose | grep -i routed ;;
+            2) ufw_route_rule allow ;;
+            3) ufw_route_rule deny ;;
+            4)
+                network_select_interface; in_if="$NET_SELECTED_IFACE"
+                network_select_interface; out_if="$NET_SELECTED_IFACE"
+                ufw_run "Route $in_if -> $out_if разрешён." "Ошибка." ufw route allow in on "$in_if" out on "$out_if"
+                ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Защита SSH ---
+ufw_protect_ssh() { ufw_allow_port "$ssh_port" tcp "SSH"; }
+ufw_limit_ssh() { ufw_run "SSH TCP/$ssh_port ограничен (limit)." "Ошибка." ufw limit "${ssh_port}/tcp"; }
+
+ufw_ssh_menu() {
+    local c ip sn
+    while true; do
+        echo
+        echo "${colors[g]}=== Защита SSH ===${colors[x]}"
+        echo "Настроенный порт: $ssh_port"
+        echo "1. Разрешить текущий SSH-порт"
+        echo "2. Разрешить SSH только с определённого IP"
+        echo "3. Разрешить SSH только из подсети"
+        echo "4. Ограничить SSH через ufw limit"
+        echo "5. Показать SSH-правила UFW"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ufw_protect_ssh ;;
+            2)
+                read -r -p "IP-адрес: " ip
+                if validate_ipv4 "$ip" || validate_ipv6 "$ip"; then
+                    ufw_ip_to_port allow "$ip" "$ssh_port" tcp
+                else
+                    echo "${colors[r]}Некорректный IP.${colors[x]}"
+                fi
+                ;;
+            3)
+                read -r -p "Подсеть (CIDR): " sn
+                if validate_cidr "$sn"; then
+                    ufw_subnet_to_port allow "$sn" "$ssh_port" tcp
+                else
+                    echo "${colors[r]}Некорректная подсеть.${colors[x]}"
+                fi
+                ;;
+            4)
+                echo "${colors[y]}ufw limit ограничивает число подключений с одного IP за короткое время (защита от перебора паролей).${colors[x]}"
+                confirm "Применить limit к SSH TCP/$ssh_port?" "y" && ufw_limit_ssh
+                ;;
+            5) ufw status numbered | grep -E "${ssh_port}/tcp|SSH" ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Профили приложений ---
+ufw_app_list() { ufw app list; }
+ufw_app_info() {
+    local app
+    read -r -p "Название профиля: " app
+    ufw app info "$app"
+}
+ufw_app_allow() {
+    local app
+    ufw app list
+    read -r -p "Название профиля для разрешения: " app
+    ufw_run "Профиль $app разрешён." "Ошибка." ufw allow "$app"
+}
+ufw_app_delete() {
+    local app
+    ufw status numbered
+    read -r -p "Название профиля для удаления правила: " app
+    ufw_run "Правило профиля $app удалено." "Ошибка." ufw delete allow "$app"
+}
+ufw_app_menu() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Профили приложений ===${colors[x]}"
+        echo "1. ufw app list"
+        echo "2. Информация о профиле"
+        echo "3. Разрешить профиль"
+        echo "4. Удалить правило профиля"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ufw_app_list ;;
+            2) ufw_app_info ;;
+            3) ufw_app_allow ;;
+            4) ufw_app_delete ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Логирование ---
+ufw_show_logging() { ufw status verbose | grep -i "Logging"; }
+ufw_set_logging() {
+    local lvl
+    echo "Текущий уровень: $(ufw_show_logging)"
+    echo "off low medium high full"
+    read -r -p "Новый уровень логирования: " lvl
+    case "$lvl" in
+        off|low) ufw logging "$lvl" ;;
+        medium|high|full)
+            echo "${colors[y]}Внимание: уровень '$lvl' может создавать большой объём логов.${colors[x]}"
+            confirm "Продолжить?" "n" && ufw logging "$lvl"
+            ;;
+        *) echo "${colors[r]}Неверный уровень.${colors[x]}"; return ;;
+    esac
+    echo "${colors[g]}[OK] Уровень логирования: $(ufw_show_logging)${colors[x]}"
+}
+ufw_logging_menu() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Логирование UFW ===${colors[x]}"
+        ufw_show_logging
+        echo "1. Изменить уровень логирования"
+        echo "2. Показать последние записи UFW"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ufw_set_logging ;;
+            2)
+                if [ -f /var/log/ufw.log ]; then
+                    tail -n 50 /var/log/ufw.log
+                else
+                    journalctl -k -n 50 --no-pager 2>/dev/null | grep -i UFW
+                fi
+                ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- Политики по умолчанию ---
+ufw_show_default_policies() { ufw status verbose | grep -i "Default:"; }
+ufw_set_default_policies() {
+    local which target pc policy
+    echo "${colors[c]}Текущие политики:${colors[x]}"
+    ufw_show_default_policies
+    echo
+    echo "1. Incoming"
+    echo "2. Outgoing"
+    echo "3. Routed"
+    read -r -p "Что изменить: " which
+    case "$which" in
+        1) target="incoming" ;;
+        2) target="outgoing" ;;
+        3) target="routed" ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+    echo "1. allow"
+    echo "2. deny"
+    echo "3. reject"
+    read -r -p "Новая политика: " pc
+    case "$pc" in
+        1) policy="allow" ;;
+        2) policy="deny" ;;
+        3) policy="reject" ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+    if [ "$target" = "outgoing" ] && [ "$policy" != "allow" ]; then
+        echo "${colors[r]}ВНИМАНИЕ: запрет исходящего трафика по умолчанию может нарушить работу сервера (обновления, DNS и т.д.).${colors[x]}"
+        confirm_dangerous "Продолжить?" || return
+    fi
+    ufw_run "Политика $target установлена: $policy." "Не удалось изменить политику." ufw default "$policy" "$target"
+}
+
+# --- Расширенный конструктор правила ---
+ufw_rule_builder() {
+    echo "${colors[g]}=== Расширенный конструктор правила ===${colors[x]}"
+    local action direction proto src dst sport dport iface comment a d p s ds cmd pattern_check
+
+    echo "Действие: 1) ALLOW 2) DENY 3) REJECT 4) LIMIT"
+    read -r -p "Выбор: " a
+    case "$a" in
+        1) action="allow" ;; 2) action="deny" ;; 3) action="reject" ;; 4) action="limit" ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    echo "Направление: 1) IN 2) OUT 3) ROUTE"
+    read -r -p "Выбор: " d
+    case "$d" in
+        1) direction="in" ;; 2) direction="out" ;; 3) direction="route" ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    echo "Протокол: 1) TCP 2) UDP 3) ANY"
+    read -r -p "Выбор: " p
+    case "$p" in
+        1) proto="tcp" ;; 2) proto="udp" ;; 3) proto="any" ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    echo "Source: 1) ANY 2) IP 3) CIDR"
+    read -r -p "Выбор: " s
+    case "$s" in
+        1) src="any" ;;
+        2) read -r -p "Source IP: " src; { validate_ipv4 "$src" || validate_ipv6 "$src"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
+        3) read -r -p "Source CIDR: " src; validate_cidr "$src" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    echo "Destination: 1) ANY 2) IP 3) CIDR"
+    read -r -p "Выбор: " ds
+    case "$ds" in
+        1) dst="any" ;;
+        2) read -r -p "Destination IP: " dst; { validate_ipv4 "$dst" || validate_ipv6 "$dst"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
+        3) read -r -p "Destination CIDR: " dst; validate_cidr "$dst" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    read -r -p "Source port (можно пусто): " sport
+    if [ -n "$sport" ] && ! validate_port "$sport"; then echo "${colors[r]}Некорректный source port.${colors[x]}"; return; fi
+    read -r -p "Destination port (можно пусто): " dport
+    if [ -n "$dport" ] && ! validate_port "$dport"; then echo "${colors[r]}Некорректный destination port.${colors[x]}"; return; fi
+    read -r -p "Interface (можно пусто): " iface
+    read -r -p "Comment (можно пусто): " comment
+
+    echo
+    echo "${colors[y]}Будет добавлено правило:${colors[x]}"
+    echo
+    echo "$(echo "$action" | tr '[:lower:]' '[:upper:]') $(echo "$direction" | tr '[:lower:]' '[:upper:]') $(echo "$proto" | tr '[:lower:]' '[:upper:]')"
+    echo "FROM ${src}${sport:+ PORT $sport}"
+    echo "TO ${dst}${dport:+ PORT $dport}"
+    [ -n "$iface" ] && echo "INTERFACE $iface"
+    [ -n "$comment" ] && echo "COMMENT $comment"
+    echo
+
+    pattern_check="${dport:-$sport}"
+    if [ -n "$pattern_check" ] && ufw_rule_exists "${pattern_check}/${proto}.*$(echo "$action" | tr '[:lower:]' '[:upper:]')"; then
+        echo "${colors[y]}Возможно похожее правило уже существует. Проверьте 'ufw status' перед продолжением.${colors[x]}"
+    fi
+
+    confirm "Продолжить?" "y" || { echo "${colors[c]}Отменено.${colors[x]}"; return; }
+
+    cmd=(ufw)
+    if [ "$direction" = "route" ]; then
+        cmd+=(route "$action")
+    else
+        cmd+=("$action" "$direction")
+        [ -n "$iface" ] && cmd+=(on "$iface")
+    fi
+    [ "$proto" != "any" ] && cmd+=(proto "$proto")
+    cmd+=(from "$src")
+    [ -n "$sport" ] && cmd+=(port "$sport")
+    cmd+=(to "$dst")
+    [ -n "$dport" ] && cmd+=(port "$dport")
+    [ -n "$comment" ] && cmd+=(comment "$comment")
+
+    ufw_run "Правило добавлено." "Не удалось добавить правило." "${cmd[@]}"
+}
+
+# --- Резервная копия / восстановление UFW ---
+ufw_backup() {
+    mkdir -p "$UFW_BACKUP_DIR"
+    local dest
+    dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$dest"
+    if cp -p /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/before.rules /etc/ufw/after.rules "$dest/" 2>/dev/null; then
+        echo "${colors[g]}[OK] Резервная копия UFW создана: $dest${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось создать полную резервную копию.${colors[x]}"
+    fi
+}
+
+ufw_restore() {
+    local backups=() i=1 b num chosen
+    if [ ! -d "$UFW_BACKUP_DIR" ] || [ -z "$(ls -A "$UFW_BACKUP_DIR" 2>/dev/null)" ]; then
+        echo "${colors[c]}Резервные копии не найдены.${colors[x]}"
+        return
+    fi
+    backups=("$UFW_BACKUP_DIR"/*)
+    for b in "${backups[@]}"; do
+        echo "$i. $(basename "$b")"
+        ((i++))
+    done
+    read -r -p "Номер резервной копии для восстановления: " num
+    if [[ ! "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 1 ] || [ "$num" -gt "${#backups[@]}" ]; then
+        echo "${colors[r]}Неверный номер.${colors[x]}"
+        return
+    fi
+    chosen="${backups[$((num - 1))]}"
+    if [ "$running_via_ssh" -eq 1 ]; then
+        echo "${colors[y]}ВНИМАНИЕ: восстановление правил UFW из резервной копии может закрыть текущий доступ по SSH, если в бэкапе не было правила для порта $ssh_port.${colors[x]}"
+    fi
+    confirm_dangerous "Восстановить правила UFW из $chosen?" || return
+    cp -p "$chosen"/* /etc/ufw/ 2>/dev/null
+    ufw_run "Правила восстановлены и перезагружены." "Не удалось перезагрузить UFW после восстановления." ufw reload
+}
+
+ufw_backup_menu() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Резервная копия / восстановление UFW ===${colors[x]}"
+        echo "1. Создать backup UFW"
+        echo "2. Показать существующие backup"
+        echo "3. Восстановить backup"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ufw_backup ;;
+            2) [ -d "$UFW_BACKUP_DIR" ] && ls -1 "$UFW_BACKUP_DIR" || echo "${colors[c]}Нет резервных копий.${colors[x]}" ;;
+            3) ufw_restore ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+

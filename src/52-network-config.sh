@@ -1,0 +1,704 @@
+# --- Общий диспетчер применения по backend ---
+network_apply_config() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
+    network_require_backend "$iface" || return 1
+    case "$NET_BACKEND" in
+        netplan) network_apply_netplan "$iface" "$mode" "$ip" "$cidr" "$gw" "$dns" ;;
+        networkmanager) network_apply_nm "$iface" "$mode" "$ip" "$cidr" "$gw" "$dns" ;;
+        networkd) network_apply_networkd "$iface" "$mode" "$ip" "$cidr" "$gw" "$dns" ;;
+        interfaces) network_apply_interfaces "$iface" "$mode" "$ip" "$cidr" "$gw" "$dns" ;;
+        *)
+            echo "${colors[r]}Не удалось определить сетевой backend. Изменение отменено.${colors[x]}"
+            return 1
+            ;;
+    esac
+}
+
+network_show_after_change() {
+    local iface="$1" gw
+    gw=$(network_get_default_gateway)
+    echo
+    echo "${colors[g]}=== Новая конфигурация ===${colors[x]}"
+    printf "%-12s%s\n" "Interface:" "$iface"
+    printf "%-12s%s\n" "MAC:" "$(cat "/sys/class/net/$iface/address" 2>/dev/null)"
+    printf "%-12s%s\n" "IPv4:" "$(network_get_interface_ipv4 "$iface")"
+    printf "%-12s%s\n" "IPv6:" "$(network_get_interface_ipv6 "$iface")"
+    printf "%-12s%s\n" "Gateway:" "$gw"
+    printf "%-12s%s\n" "DNS:" "$(network_get_dns)"
+    printf "%-12s%s\n" "MTU:" "$(cat "/sys/class/net/$iface/mtu" 2>/dev/null)"
+    echo
+    if ip link show dev "$iface" 2>/dev/null | grep -q "state UP"; then
+        echo "${colors[g]}[OK] Interface UP${colors[x]}"
+    else
+        echo "${colors[r]}[FAIL] Interface UP${colors[x]}"
+    fi
+    if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1; then
+        echo "${colors[g]}[OK] Gateway${colors[x]}"
+    else
+        echo "${colors[r]}[FAIL] Gateway${colors[x]}"
+    fi
+    if getent hosts ya.ru >/dev/null 2>&1; then
+        echo "${colors[g]}[OK] DNS resolve${colors[x]}"
+    else
+        echo "${colors[r]}[FAIL] DNS resolve${colors[x]}"
+    fi
+    if [ "$running_via_ssh" -eq 1 ]; then
+        echo "${colors[g]}[OK] Текущая SSH-сессия активна${colors[x]}"
+    fi
+    network_check_dns_health
+}
+
+# Проверяет, что после изменения сети остались рабочие DNS-серверы,
+# и при необходимости сразу предлагает их настроить.
+network_check_dns_health() {
+    if [ -z "$(network_get_dns)" ] || ! getent hosts ya.ru >/dev/null 2>&1; then
+        echo
+        echo "${colors[r]}ВНИМАНИЕ: DNS не отвечает или список серверов пуст (/etc/resolv.conf).${colors[x]}"
+        confirm "Настроить DNS сейчас?" "y" && network_configure_dns
+    fi
+}
+
+# --- IPv4: настройка / DHCP-Static ---
+network_configure_ipv4() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE"
+    network_require_backend "$iface" || return 1
+
+    local cur_ip cur_cidr cur_gw cur_dns cur_addr
+    cur_addr=$(network_get_interface_ipv4 "$iface")
+    cur_ip="${cur_addr%%/*}"
+    cur_cidr="${cur_addr##*/}"
+    [ -z "$cur_cidr" ] || [ "$cur_cidr" = "$cur_addr" ] && cur_cidr=24
+    cur_gw=$(network_get_default_gateway)
+    cur_dns=$(network_get_dns)
+    if [ -z "$cur_dns" ]; then
+        cur_dns="1.1.1.1 8.8.8.8"
+        echo "${colors[y]}Текущие DNS не обнаружены, подставлены значения по умолчанию.${colors[x]}"
+    fi
+
+    local new_ip new_cidr new_gw new_dns
+    read -r -e -i "$cur_ip" -p "IPv4 [$cur_ip]: " new_ip
+    new_ip="${new_ip:-$cur_ip}"
+    read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr
+    new_cidr="${new_cidr:-$cur_cidr}"
+    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw
+    new_gw="${new_gw:-$cur_gw}"
+    read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns
+    new_dns="${new_dns:-$cur_dns}"
+
+    if ! validate_ipv4 "$new_ip"; then
+        echo "${colors[r]}Некорректный IPv4-адрес.${colors[x]}"
+        return 1
+    fi
+    if ! validate_cidr_prefix "$new_cidr" 32; then
+        echo "${colors[r]}Некорректный CIDR.${colors[x]}"
+        return 1
+    fi
+    if [ -n "$new_gw" ] && ! validate_ipv4 "$new_gw"; then
+        echo "${colors[r]}Некорректный gateway.${colors[x]}"
+        return 1
+    fi
+    local d
+    for d in $new_dns; do
+        if ! validate_ipv4 "$d" && ! validate_ipv6 "$d"; then
+            echo "${colors[r]}Некорректный DNS-адрес: $d${colors[x]}"
+            return 1
+        fi
+    done
+
+    if [ -z "$new_dns" ]; then
+        echo "${colors[r]}ВНИМАНИЕ: список DNS пуст. После применения сервер останется без DNS-серверов.${colors[x]}"
+        confirm_dangerous "Продолжить без DNS?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+    fi
+
+    if [ "$running_via_ssh" -eq 1 ]; then
+        echo
+        echo "${colors[r]}ВНИМАНИЕ${colors[x]}"
+        echo "Вы подключены к серверу через SSH."
+        echo "Текущий адрес сервера: $ssh_server_ip"
+        echo "Новый адрес: $new_ip"
+        echo "После применения текущая SSH-сессия может быть разорвана."
+        echo
+        confirm_dangerous "Продолжить смену IP-адреса?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+    else
+        confirm "Применить новую конфигурацию IPv4?" "n" || return 1
+    fi
+
+    if network_apply_config "$iface" "static" "$new_ip" "$new_cidr" "$new_gw" "$new_dns"; then
+        network_show_after_change "$iface"
+    else
+        echo "${colors[r]}Применение конфигурации не выполнено.${colors[x]}"
+    fi
+}
+
+network_configure_dhcp() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE" mode_choice
+    echo "1. DHCP"
+    echo "2. Static"
+    read -r -p "Выберите режим: " mode_choice
+    case "$mode_choice" in
+        1)
+            if [ "$running_via_ssh" -eq 1 ]; then
+                confirm_dangerous "Переключение на DHCP может изменить IP-адрес и разорвать SSH-сессию. Продолжить?" || return
+            fi
+            if network_apply_config "$iface" "dhcp" "" "" "" ""; then
+                network_show_after_change "$iface"
+            fi
+            ;;
+        2) network_configure_ipv4 ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+    esac
+}
+
+network_configure_gateway() {
+    echo "${colors[c]}Изменение gateway выполняется через настройку IPv4 (адрес и DNS можно оставить прежними, нажимая Enter).${colors[x]}"
+    network_configure_ipv4
+}
+
+# --- DNS ---
+network_dns_apply() {
+    local dns_list="$1" iface ip cidr gw addr cur_dns d
+    if [ -z "$dns_list" ]; then
+        echo "${colors[r]}ВНИМАНИЕ: список DNS пуст. После применения сервер останется без DNS-серверов.${colors[x]}"
+        confirm_dangerous "Продолжить без DNS?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+    fi
+    cur_dns=$(network_get_dns)
+    for d in $cur_dns; do
+        if [ "$d" = "127.0.0.1" ] || [ "$d" = "127.0.0.53" ]; then
+            if [[ " $dns_list " != *" $d "* ]]; then
+                echo "${colors[y]}ВНИМАНИЕ: сейчас DNS указывает на локальный резолвер ($d) — это обычно${colors[x]}"
+                echo "${colors[y]}означает, что на сервере работает свой кэширующий/рекурсивный DNS${colors[x]}"
+                echo "${colors[y]}(unbound/dnsmasq/bind и т.п.), а не забытый дефолт. Новый список его заменит.${colors[x]}"
+                confirm_dangerous "Всё равно заменить DNS на «$dns_list»?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+            fi
+            break
+        fi
+    done
+    network_select_interface || return
+    iface="$NET_SELECTED_IFACE"
+    addr=$(network_get_interface_ipv4 "$iface")
+    ip="${addr%%/*}"
+    cidr="${addr##*/}"
+    gw=$(network_get_default_gateway)
+    if network_apply_config "$iface" "static" "$ip" "$cidr" "$gw" "$dns_list"; then
+        echo "${colors[g]}[OK] DNS обновлён: $dns_list${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось обновить DNS.${colors[x]}"
+    fi
+}
+
+network_configure_dns() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Настройка DNS ===${colors[x]}"
+        echo "Текущие DNS: $(network_get_dns)"
+        echo "1. Показать DNS"
+        echo "2. Добавить DNS"
+        echo "3. Изменить DNS (весь список)"
+        echo "4. Удалить DNS"
+        echo "5. Восстановить предыдущие настройки"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) network_get_dns ;;
+            2)
+                local new_dns_ip
+                read -r -p "IP DNS-сервера для добавления: " new_dns_ip
+                if validate_ipv4 "$new_dns_ip" || validate_ipv6 "$new_dns_ip"; then
+                    network_dns_apply "$(echo "$(network_get_dns) $new_dns_ip" | xargs)"
+                else
+                    echo "${colors[r]}Некорректный адрес.${colors[x]}"
+                fi
+                ;;
+            3)
+                local new_dns_list d ok=1 cur_dns_list
+                cur_dns_list=$(network_get_dns)
+                [ -z "$cur_dns_list" ] && cur_dns_list="1.1.1.1 8.8.8.8"
+                read -r -e -i "$cur_dns_list" -p "Новый список DNS через пробел: " new_dns_list
+                for d in $new_dns_list; do
+                    { validate_ipv4 "$d" || validate_ipv6 "$d"; } || ok=0
+                done
+                if [ "$ok" -eq 1 ]; then
+                    network_dns_apply "$new_dns_list"
+                else
+                    echo "${colors[r]}Список содержит некорректный адрес.${colors[x]}"
+                fi
+                ;;
+            4)
+                local del_dns_ip remaining
+                read -r -p "IP DNS-сервера для удаления: " del_dns_ip
+                remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | tr '\n' ' ')
+                network_dns_apply "$remaining"
+                ;;
+            5)
+                if [ -n "$NET_REVERT_BACKUP_FILE" ]; then
+                    echo "${colors[y]}Резервная копия текущей сессии: $NET_REVERT_BACKUP_FILE${colors[x]}"
+                    confirm "Восстановить эту резервную копию?" "n" && restore_file "$NET_REVERT_TARGET_FILE" "$NET_REVERT_BACKUP_FILE"
+                else
+                    echo "${colors[c]}Нет сохранённой резервной копии в этой сессии.${colors[x]}"
+                fi
+                ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+    done
+}
+
+# --- IPv6 ---
+network_netplan_ipv6_write() {
+    local iface="$1" mode="$2" ip6="$3" prefix="$4" gw6="$5"
+    local file="/etc/netplan/91-setup-sh-${iface}-ipv6.yaml"
+    {
+        echo "network:"
+        echo "  version: 2"
+        echo "  ethernets:"
+        echo "    ${NET_CONFIG_ID:-$iface}:"
+        if [ "$mode" = "auto" ]; then
+            echo "      dhcp6: true"
+            echo "      accept-ra: true"
+        elif [ "$mode" = "disabled" ]; then
+            echo "      dhcp6: false"
+            echo "      accept-ra: false"
+            echo "      link-local: []"
+        else
+            echo "      addresses: [${ip6}/${prefix}]"
+            if [ -n "$gw6" ]; then
+                echo "      routes:"
+                echo "        - to: ::/0"
+                echo "          via: ${gw6}"
+            fi
+        fi
+    } > "$file"
+    chmod 600 "$file"
+}
+
+
+# sysctl.disable_ipv6 без persistence переживает только до перезагрузки, а на
+# backend'ах networkmanager/netplan/networkd сама сетевая служба при
+# следующем поднятии линка (DHCP-обновление, carrier-flap, systemctl restart)
+# возвращает интерфейс к своей политике ipv6 (auto) и заново включает его —
+# поэтому голого 'sysctl -w' на Debian 13 недостаточно даже без перезагрузки.
+network_disable_ipv6() {
+    local iface="$1"
+    local sysctl_file="/etc/sysctl.d/71-setup-sh-disable-ipv6-${iface}.conf"
+    network_require_backend "$iface" || return 1
+    sysctl -w "net.ipv6.conf.${iface}.disable_ipv6=1" >/dev/null
+    mkdir -p /etc/sysctl.d
+    printf 'net.ipv6.conf.%s.disable_ipv6 = 1\n' "$iface" > "$sysctl_file"
+    case "$NET_BACKEND" in
+        networkmanager)
+            local conn; conn=$(network_nm_get_connection "$iface")
+            if [ -n "$conn" ]; then
+                nmcli con mod "$conn" ipv6.method disabled
+                nmcli con up "$conn" >/dev/null 2>&1
+            fi
+            ;;
+        netplan)
+            network_netplan_ipv6_write "$iface" "disabled"
+            netplan apply
+            ;;
+        networkd)
+            local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
+            if [ -f "$netfile" ]; then
+                sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+                sed -i '/^\[Network\]/a LinkLocalAddressing=ipv4\nIPv6AcceptRA=false' "$netfile"
+                systemctl restart systemd-networkd
+            fi
+            ;;
+    esac
+}
+
+
+network_enable_ipv6() {
+    local iface="$1"
+    local sysctl_file="/etc/sysctl.d/71-setup-sh-disable-ipv6-${iface}.conf"
+    network_require_backend "$iface" || return 1
+    rm -f "$sysctl_file"
+    sysctl -w "net.ipv6.conf.${iface}.disable_ipv6=0" >/dev/null
+    case "$NET_BACKEND" in
+        networkmanager)
+            local conn; conn=$(network_nm_get_connection "$iface")
+            if [ -n "$conn" ]; then
+                nmcli con mod "$conn" ipv6.method auto
+                nmcli con up "$conn" >/dev/null 2>&1
+            fi
+            ;;
+        netplan)
+            network_netplan_ipv6_write "$iface" "auto"
+            netplan try --timeout 120
+            ;;
+        networkd)
+            local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
+            [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+            systemctl restart systemd-networkd
+            ;;
+    esac
+}
+
+
+network_configure_ipv6() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE" cur_ip6 c
+    cur_ip6=$(network_get_interface_ipv6 "$iface")
+    echo "Текущий IPv6: ${cur_ip6:-нет}"
+    echo "1. Автоконфигурация (SLAAC/DHCPv6)"
+    echo "2. Статический IPv6"
+    echo "3. Отключить IPv6 на интерфейсе"
+    read -r -p "Выбор: " c
+    case "$c" in
+        1)
+            network_enable_ipv6 "$iface"
+            ;;
+        2)
+            local new_ip6 new_prefix new_gw6
+            read -r -p "IPv6 адрес: " new_ip6
+            read -r -p "Префикс (0-128) [64]: " new_prefix
+            new_prefix="${new_prefix:-64}"
+            read -r -p "Gateway IPv6 (можно пусто): " new_gw6
+            if ! validate_ipv6 "$new_ip6"; then
+                echo "${colors[r]}Некорректный IPv6.${colors[x]}"
+                return
+            fi
+            if ! validate_cidr_prefix "$new_prefix" 128; then
+                echo "${colors[r]}Некорректный префикс.${colors[x]}"
+                return
+            fi
+            if [ "$running_via_ssh" -eq 1 ]; then
+                confirm_dangerous "Изменение IPv6 может повлиять на доступ. Продолжить?" || return
+            fi
+            network_require_backend "$iface" || return 1
+            rm -f "/etc/sysctl.d/71-setup-sh-disable-ipv6-${iface}.conf"
+            sysctl -w "net.ipv6.conf.${iface}.disable_ipv6=0" >/dev/null
+            case "$NET_BACKEND" in
+                networkmanager)
+                    local conn; conn=$(network_nm_get_connection "$iface")
+                    if [ -n "$conn" ]; then
+                        nmcli con mod "$conn" ipv6.method manual ipv6.addresses "${new_ip6}/${new_prefix}" ipv6.gateway "$new_gw6"
+                        nmcli con up "$conn" >/dev/null 2>&1
+                    fi
+                    ;;
+                netplan)
+                    network_netplan_ipv6_write "$iface" "static" "$new_ip6" "$new_prefix" "$new_gw6"
+                    netplan try --timeout 120
+                    ;;
+                networkd)
+                    local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
+                    [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+                    ;;
+                *) echo "${colors[c]}Автоматическая настройка IPv6 для этого backend не реализована. При необходимости используйте 'ip -6 addr add' вручную.${colors[x]}" ;;
+            esac
+            ;;
+        3)
+            if confirm_dangerous "Отключить IPv6 на $iface?"; then
+                network_disable_ipv6 "$iface"
+                network_check_dns_health
+            fi
+            ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+    esac
+}
+
+# --- Маршрутизация ---
+network_route_add() {
+    local dest gw iface metric cmd
+    read -r -p "Destination (напр. 10.10.0.0/24 или default): " dest
+    read -r -p "Gateway: " gw
+    network_select_interface
+    iface="$NET_SELECTED_IFACE"
+    read -r -p "Metric (можно пусто): " metric
+
+    if [ "$dest" != "default" ] && ! validate_cidr "$dest"; then
+        echo "${colors[r]}Некорректный destination.${colors[x]}"
+        return
+    fi
+    if [ -n "$gw" ] && ! validate_ipv4 "$gw" && ! validate_ipv6 "$gw"; then
+        echo "${colors[r]}Некорректный gateway.${colors[x]}"
+        return
+    fi
+
+    cmd=(ip route add "$dest")
+    [ -n "$gw" ] && cmd+=(via "$gw")
+    [ -n "$iface" ] && cmd+=(dev "$iface")
+    [ -n "$metric" ] && cmd+=(metric "$metric")
+
+    echo "${colors[y]}Будет выполнено: ${cmd[*]}${colors[x]}"
+    confirm "Добавить маршрут?" "y" || return
+    if "${cmd[@]}"; then
+        echo "${colors[g]}[OK] Маршрут добавлен.${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось добавить маршрут.${colors[x]}"
+    fi
+}
+
+network_route_delete() {
+    local num target
+    ip route show | nl -w2 -s') '
+    read -r -p "Номер маршрута для удаления: " num
+    target=$(ip route show | sed -n "${num}p")
+    if [ -z "$target" ]; then
+        echo "${colors[r]}Маршрут не найден.${colors[x]}"
+        return
+    fi
+    echo "Будет удалён: $target"
+    confirm_dangerous "Удалить этот маршрут?" || return
+    # shellcheck disable=SC2086
+    if ip route del $target; then
+        echo "${colors[g]}[OK] Маршрут удалён.${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось удалить маршрут.${colors[x]}"
+    fi
+}
+
+network_routes_menu() {
+    local c
+    while true; do
+        echo
+        echo "${colors[g]}=== Маршрутизация ===${colors[x]}"
+        ip route show
+        echo
+        echo "1. Показать маршруты"
+        echo "2. Добавить статический маршрут"
+        echo "3. Удалить статический маршрут"
+        echo "0. Назад"
+        read -r -p "Выбор: " c
+        case "$c" in
+            1) ip route show ;;
+            2) network_route_add ;;
+            3) network_route_delete ;;
+            0) return ;;
+            *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
+        esac
+        pause_menu
+    done
+}
+
+# --- MTU ---
+network_change_mtu() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE" cur_mtu new_mtu
+    cur_mtu=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null)
+    read -r -p "Новый MTU для $iface [$cur_mtu]: " new_mtu
+    new_mtu="${new_mtu:-$cur_mtu}"
+    if [[ ! "$new_mtu" =~ ^[0-9]+$ ]] || [ "$new_mtu" -lt 68 ] || [ "$new_mtu" -gt 9000 ]; then
+        echo "${colors[r]}Некорректное значение MTU (68-9000).${colors[x]}"
+        return
+    fi
+    network_require_backend "$iface" || return 1
+    if ip link set dev "$iface" mtu "$new_mtu"; then
+        echo "${colors[g]}[OK] MTU изменён на $new_mtu.${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось изменить MTU.${colors[x]}"
+        return
+    fi
+    case "$NET_BACKEND" in
+        netplan)
+            local file="/etc/netplan/92-setup-sh-${iface}-mtu.yaml"
+            {
+                echo "network:"
+                echo "  version: 2"
+                echo "  ethernets:"
+                echo "    ${NET_CONFIG_ID:-$iface}:"
+                echo "      mtu: ${new_mtu}"
+            } > "$file"
+            netplan apply
+            ;;
+        networkmanager)
+            local conn; conn=$(network_nm_get_connection "$iface")
+            [ -n "$conn" ] && nmcli con mod "$conn" 802-3-ethernet.mtu "$new_mtu"
+            ;;
+        *) echo "${colors[c]}Значение применено только на время работы (runtime). Для постоянства отредактируйте конфигурацию backend вручную.${colors[x]}" ;;
+    esac
+}
+
+# --- MAC-адрес ---
+network_random_mac() {
+    printf '02:%02x:%02x:%02x:%02x:%02x\n' \
+        "$((RANDOM % 256))" "$((RANDOM % 256))" "$((RANDOM % 256))" "$((RANDOM % 256))" "$((RANDOM % 256))"
+}
+
+network_change_mac() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE" cur_mac new_mac mode
+    cur_mac=$(cat "/sys/class/net/$iface/address" 2>/dev/null)
+    echo "Текущий MAC-адрес $iface: $cur_mac"
+    echo "1. Задать конкретный MAC-адрес"
+    echo "2. Сгенерировать случайный MAC"
+    echo "0. Назад"
+    read -r -p "Выбор: " mode
+    case "$mode" in
+        1) read -r -p "Новый MAC-адрес (XX:XX:XX:XX:XX:XX): " new_mac ;;
+        2)
+            new_mac=$(network_random_mac)
+            echo "Сгенерирован: $new_mac"
+            ;;
+        0) return ;;
+        *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
+    esac
+
+    if ! [[ "$new_mac" =~ ^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$ ]]; then
+        echo "${colors[r]}Некорректный формат MAC-адреса.${colors[x]}"
+        return 1
+    fi
+
+    if [ "$running_via_ssh" -eq 1 ] && [ "$iface" = "$(network_get_default_interface)" ]; then
+        echo "${colors[r]}ВНИМАНИЕ: это интерфейс, через который может проходить текущая SSH-сессия. Смена MAC кратковременно отключит интерфейс.${colors[x]}"
+        show_ssh_state
+    fi
+    confirm_dangerous "Сменить MAC-адрес $iface на $new_mac?" || return
+
+    network_require_backend "$iface" || return 1
+    if ip link set dev "$iface" down && ip link set dev "$iface" address "$new_mac" && ip link set dev "$iface" up; then
+        echo "${colors[g]}[OK] MAC-адрес изменён (runtime): $new_mac${colors[x]}"
+    else
+        echo "${colors[r]}[ERROR] Не удалось изменить MAC-адрес.${colors[x]}"
+        ip link set dev "$iface" up 2>/dev/null
+        return 1
+    fi
+
+    case "$NET_BACKEND" in
+        netplan)
+            local file="/etc/netplan/93-setup-sh-${iface}-mac.yaml"
+            {
+                echo "network:"
+                echo "  version: 2"
+                echo "  ethernets:"
+                echo "    ${NET_CONFIG_ID:-$iface}:"
+                echo "      macaddress: ${new_mac}"
+            } > "$file"
+            netplan apply
+            ;;
+        networkmanager)
+            local conn; conn=$(network_nm_get_connection "$iface")
+            [ -n "$conn" ] && nmcli con mod "$conn" 802-3-ethernet.cloned-mac-address "$new_mac"
+            ;;
+        networkd)
+            local link_file="/etc/systemd/network/10-${iface}.link"
+            {
+                echo "[Match]"
+                echo "OriginalName=${iface}"
+                echo
+                echo "[Link]"
+                echo "MACAddress=${new_mac}"
+            } > "$link_file"
+            echo "${colors[y]}Файл $link_file создан. Правило udev применится при следующей загрузке/пересоздании интерфейса.${colors[x]}"
+            ;;
+        interfaces)
+            if grep -qE "^iface[[:space:]]+${iface}[[:space:]]" "$NET_BACKEND_FILE" 2>/dev/null; then
+                backup_file "$NET_BACKEND_FILE" >/dev/null
+                sed -i -E "/^iface[[:space:]]+${iface}[[:space:]]/a\\    hwaddress ether ${new_mac}" "$NET_BACKEND_FILE"
+                echo "${colors[y]}Добавлена строка 'hwaddress ether' в $NET_BACKEND_FILE.${colors[x]}"
+            else
+                echo "${colors[c]}Секция iface для $iface не найдена в $NET_BACKEND_FILE — MAC изменён только на время работы (runtime).${colors[x]}"
+            fi
+            ;;
+        *) echo "${colors[c]}MAC изменён только на время работы (runtime). Для постоянства настройте backend вручную.${colors[x]}" ;;
+    esac
+}
+
+# --- DHCP client-id (реальный MAC вместо DUID) ---
+# Cloud-init образы Proxmox (и вообще системы с рендерером systemd-networkd/
+# NetworkManager) по умолчанию шлют DHCP-серверу client-id вида DUID-LLT —
+# длинную hex-строку (IAID + тип + hwtype + время + MAC), а не сам MAC. В
+# таблице аренд роутера это выглядит примерно как
+# "1199683500010001323e9c01bc2411996835" вместо "bc:24:11:99:68:35" (сам MAC
+# в этой строке есть — это её последние 6 байт). Классический ifupdown+dhclient
+# так не делает и сразу шлёт MAC. Эта функция принудительно переключает
+# client-id на обычный MAC для любого backend'а.
+network_iface_uses_dhcp() {
+    # Адрес, полученный по DHCP, ip addr всегда помечает флагом "dynamic" —
+    # это верно для любого backend'а и не требует разбора конфигов.
+    ip -4 -o addr show dev "$1" 2>/dev/null | grep -q ' dynamic '
+}
+
+network_fix_dhcp_clientid() {
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE"
+
+    if ! network_iface_uses_dhcp "$iface"; then
+        echo "${colors[y]}Интерфейс $iface сейчас настроен статически — DHCP-запросы вообще не${colors[x]}"
+        echo "${colors[y]}отправляются, поэтому client-id (ни длинный DUID, ни обычный MAC)${colors[x]}"
+        echo "${colors[y]}роутеру сейчас не передаётся. Если нужно нормализовать client-id —${colors[x]}"
+        echo "${colors[y]}сначала верните DHCP (пункт 3), примените, и уже потом снова статику.${colors[x]}"
+        confirm "Всё равно записать настройку (пригодится при следующем включении DHCP)?" "n" || return 0
+    else
+        echo "На cloud-init/Proxmox-образах DHCP client-id по умолчанию — это DUID"
+        echo "(длинная hex-строка), а не MAC-адрес интерфейса. Роутер/DHCP-сервер"
+        echo "видит именно client-id, а не аппаратный MAC."
+        confirm_dangerous "Настроить $iface на отправку обычного MAC как DHCP client-id?" || return
+    fi
+
+    network_require_backend "$iface" || return 1
+    case "$NET_BACKEND" in
+        netplan)
+            local file="/etc/netplan/92-setup-sh-${iface}-dhcp-id.yaml"
+            {
+                echo "network:"
+                echo "  version: 2"
+                echo "  ethernets:"
+                echo "    ${NET_CONFIG_ID:-$iface}:"
+                echo "      dhcp-identifier: mac"
+            } > "$file"
+            chmod 600 "$file"
+            if netplan apply; then
+                echo "${colors[g]}[OK] dhcp-identifier: mac прописан для $iface (netplan).${colors[x]}"
+            else
+                echo "${colors[r]}[ERROR] netplan apply завершился с ошибкой.${colors[x]}"
+                return 1
+            fi
+            ;;
+        networkmanager)
+            local conn; conn=$(network_nm_get_connection "$iface")
+            if [ -z "$conn" ]; then
+                echo "${colors[r]}Активное подключение NetworkManager для $iface не найдено.${colors[x]}"
+                return 1
+            fi
+            nmcli con mod "$conn" ipv4.dhcp-client-id mac
+            nmcli con up "$conn" >/dev/null 2>&1
+            echo "${colors[g]}[OK] ipv4.dhcp-client-id=mac установлен для подключения $conn.${colors[x]}"
+            ;;
+        networkd)
+            local file; file=$(network_networkd_edit_file "$iface") || return 1
+            if [ ! -f "$file" ]; then
+                echo "${colors[r]}Файл $file не найден — сначала настройте интерфейс через IPv4/DHCP в этом скрипте.${colors[x]}"
+                return 1
+            fi
+            backup_file "$file" >/dev/null
+            if grep -q "^\[DHCPv4\]" "$file"; then
+                if grep -q "^ClientIdentifier=" "$file"; then
+                    sed -i "s/^ClientIdentifier=.*/ClientIdentifier=mac/" "$file"
+                else
+                    sed -i "/^\[DHCPv4\]/a ClientIdentifier=mac" "$file"
+                fi
+            else
+                printf '\n[DHCPv4]\nClientIdentifier=mac\n' >> "$file"
+            fi
+            systemctl restart systemd-networkd
+            networkctl reconfigure "$iface" 2>/dev/null
+            echo "${colors[g]}[OK] ClientIdentifier=mac прописан в $file.${colors[x]}"
+            ;;
+        interfaces)
+            local file="/etc/dhcp/dhclient.conf"
+            if [ ! -f "$file" ]; then
+                # На статике isc-dhcp-client вполне может быть не установлен —
+                # ставим, чтобы настройка сработала при следующем включении DHCP.
+                install_package isc-dhcp-client || { echo "${colors[r]}Не удалось установить isc-dhcp-client.${colors[x]}"; return 1; }
+                if [ ! -f "$file" ]; then
+                    echo "${colors[r]}Файл $file всё ещё не найден после установки пакета.${colors[x]}"
+                    return 1
+                fi
+            fi
+            backup_file "$file" >/dev/null
+            if grep -q "^[[:space:]]*send dhcp-client-identifier" "$file"; then
+                sed -i "s/^[[:space:]]*send dhcp-client-identifier.*/send dhcp-client-identifier = hardware;/" "$file"
+            else
+                echo "send dhcp-client-identifier = hardware;" >> "$file"
+            fi
+            ifdown "$iface" 2>/dev/null; ifup "$iface"
+            echo "${colors[g]}[OK] dhclient настроен отправлять аппаратный MAC как client-id.${colors[x]}"
+            ;;
+        *) echo "${colors[c]}Backend не определён — настройте DHCP client-id вручную.${colors[x]}" ;;
+    esac
+}
+

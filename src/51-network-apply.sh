@@ -1,0 +1,362 @@
+# --- Подтверждение с автоматическим откатом (для операций через SSH) ---
+network_confirm_or_rollback() {
+    local revert_func="$1" _confirm_input
+    echo
+    echo "${colors[y]}Изменения применены.${colors[x]}"
+    echo "${colors[y]}Если соединение работает — нажмите Enter в течение 120 секунд, чтобы подтвердить.${colors[x]}"
+    echo "${colors[y]}Если ничего не нажать, будет выполнен откат к предыдущей конфигурации.${colors[x]}"
+    if read -r -t 120 -p "Подтвердить [Enter]: " _confirm_input; then
+        echo "${colors[g]}Изменения подтверждены.${colors[x]}"
+        return 0
+    else
+        echo
+        echo "${colors[r]}Тайм-аут истёк. Выполняется откат...${colors[x]}"
+        "$revert_func"
+        return 1
+    fi
+}
+
+# --- netplan ---
+# Netplan объединяет значения из ВСЕХ yaml-файлов для одного интерфейса, а не
+# перекрывает их последним по алфавиту файлом — ни одиночные ключи (gateway4),
+# ни списки (nameservers.addresses). Облачный образ (cloud-init) прописывает
+# в своём 50-cloud-init.yaml и устаревший gateway4, и свой список DNS; наш
+# оверрайд добавляет современный "routes: default" и свой список DNS — в
+# итоге netplan либо падает с "Conflicting default route declarations", либо
+# молча склеивает оба списка DNS (старые серверы никогда не исчезают).
+# Нейтрализуем (комментируем) указанный ключ для этого интерфейса в ЧУЖИХ
+# netplan-файлах — свои собственные 9N-setup-sh-*.yaml не трогаем — так,
+# чтобы единственным источником для этого ключа оставался наш оверрайд.
+# Работает и с однострочными ключами (gateway4), и с вложенными блоками
+# (nameservers: со своими addresses:/search: на следующих строках).
+network_netplan_strip_foreign_key() {
+    local iface="$1" key="$2" f tmp
+    for f in /etc/netplan/*.yaml; do
+        [ -f "$f" ] || continue
+        case "$(basename "$f")" in
+            9[0-9]-setup-sh-*) continue ;;
+        esac
+        grep -qE "^[[:space:]]*${iface}:[[:space:]]*$" "$f" || continue
+        grep -qE "^[[:space:]]*${key}:" "$f" || continue
+        backup_file "$f" >/dev/null
+        tmp=$(mktemp)
+        awk -v iface="${iface}:" -v key="${key}:" '
+            BEGIN { in_iface = 0; iface_indent = -1; in_key = 0; key_indent = -1 }
+            {
+                line = $0
+                n = match(line, /[^ \t]/)
+                indent = (n > 0) ? n - 1 : -1
+                key_line = line
+                sub(/^[ \t]*/, "", key_line)
+
+                if (key_line == iface) {
+                    in_iface = 1; iface_indent = indent; in_key = 0
+                    print line
+                    next
+                }
+                if (in_iface && key_line != "" && indent <= iface_indent) {
+                    in_iface = 0; in_key = 0
+                }
+                if (in_iface && in_key && key_line != "" && indent <= key_indent) {
+                    in_key = 0
+                }
+                if (in_iface && !in_key && index(key_line, key) == 1) {
+                    in_key = 1
+                    key_indent = indent
+                    prefix = substr(line, 1, indent)
+                    print prefix "# " key_line " — отключено setup.sh (конфликт с оверрайдом 9N-setup-sh-*.yaml)"
+                    next
+                }
+                if (in_key) {
+                    print "#" line
+                    next
+                }
+                print line
+            }
+        ' "$f" > "$tmp" && mv "$tmp" "$f" && chmod 600 "$f"
+        echo "${colors[y]}В $f отключён «$key» для $iface (конфликтовал с нашим оверрайдом).${colors[x]}"
+    done
+}
+
+network_netplan_write_override() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
+    local file="/etc/netplan/90-setup-sh-${iface}.yaml"
+    local renderer="${NET_RENDERER:-networkd}"
+    {
+        echo "network:"
+        echo "  version: 2"
+        echo "  ethernets:"
+        echo "    ${NET_CONFIG_ID:-$iface}:"
+        echo "      renderer: $renderer"
+        if [ "$mode" = "dhcp" ]; then
+            echo "      dhcp4: true"
+        else
+            echo "      dhcp4: false"
+            echo "      addresses: [${ip}/${cidr}]"
+            if [ -n "$gw" ]; then
+                echo "      routes:"
+                echo "        - to: default"
+                echo "          via: ${gw}"
+            fi
+            if [ -n "$dns" ]; then
+                echo "      nameservers:"
+                echo "        addresses: [${dns// /, }]"
+            fi
+        fi
+    } > "$file"
+    chmod 600 "$file"
+    echo "$file"
+}
+
+
+network_apply_netplan() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
+    local backup_dir file errfile yaml
+    backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$backup_dir"
+    cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null
+    # Netplan читает все YAML, включая файлы установщика и cloud-init.
+    for yaml in /etc/netplan/*.yaml; do
+        [ -f "$yaml" ] || continue
+        if ! chmod 600 "$yaml"; then
+            echo "${colors[r]}Не удалось ограничить права $yaml.${colors[x]}"
+            return 1
+        fi
+    done
+    if [ "$mode" != "dhcp" ]; then
+        [ -n "$gw" ]  && network_netplan_strip_foreign_key "${NET_CONFIG_ID:-$iface}" "gateway4"
+        [ -n "$dns" ] && network_netplan_strip_foreign_key "${NET_CONFIG_ID:-$iface}" "nameservers"
+    fi
+    file=$(network_netplan_write_override "$iface" "$mode" "$ip" "$cidr" "$gw" "$dns")
+    errfile=$(mktemp)
+    trap 'rm -f "$errfile"' RETURN
+    if ! netplan generate 2>"$errfile"; then
+        echo "${colors[r]}Ошибка в конфигурации netplan:${colors[x]}"
+        cat "$errfile"
+        rm -f "$file"
+        return 1
+    fi
+    echo "${colors[y]}Backup сохранён в: $backup_dir${colors[x]}"
+    echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
+    if netplan try --timeout 120; then
+        echo "${colors[g]}Конфигурация применена и подтверждена.${colors[x]}"
+        return 0
+    else
+        echo "${colors[r]}Изменения отклонены или произошёл откат.${colors[x]}"
+        rm -f "$file"
+        netplan apply
+        return 1
+    fi
+}
+
+
+# --- NetworkManager ---
+network_nm_get_connection() {
+    nmcli -g GENERAL.CON-UUID device show "$1" 2>/dev/null
+}
+
+network_revert_nm() {
+    nmcli con mod "$NET_REVERT_NM_CONN" ipv4.method "$NET_REVERT_NM_METHOD" ipv4.addresses "$NET_REVERT_NM_ADDR" ipv4.gateway "$NET_REVERT_NM_GW" ipv4.dns "$NET_REVERT_NM_DNS"
+    nmcli con up "$NET_REVERT_NM_CONN" >/dev/null 2>&1
+}
+
+network_apply_nm() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6" conn
+    conn=$(network_nm_get_connection "$iface")
+    if [ -z "$conn" ]; then
+        echo "${colors[r]}Активное подключение NetworkManager для $iface не найдено.${colors[x]}"
+        return 1
+    fi
+    NET_REVERT_NM_CONN="$conn"
+    NET_REVERT_NM_METHOD=$(nmcli -g ipv4.method con show "$conn")
+    NET_REVERT_NM_ADDR=$(nmcli -g ipv4.addresses con show "$conn")
+    NET_REVERT_NM_GW=$(nmcli -g ipv4.gateway con show "$conn")
+    NET_REVERT_NM_DNS=$(nmcli -g ipv4.dns con show "$conn")
+
+    if [ "$mode" = "dhcp" ]; then
+        nmcli con mod "$conn" ipv4.method auto ipv4.addresses "" ipv4.gateway "" ipv4.dns ""
+    else
+        nmcli con mod "$conn" ipv4.method manual ipv4.addresses "${ip}/${cidr}" ipv4.gateway "$gw" ipv4.dns "$dns"
+    fi
+    if ! nmcli con up "$conn" >/dev/null 2>&1; then
+        echo "${colors[r]}Ошибка применения настроек NetworkManager.${colors[x]}"
+        network_revert_nm
+        return 1
+    fi
+    if [ "$running_via_ssh" -eq 1 ]; then
+        network_confirm_or_rollback network_revert_nm
+    fi
+}
+
+# --- systemd-networkd ---
+network_revert_networkd() {
+    if [ -n "$NET_REVERT_BACKUP_FILE" ] && [ -f "$NET_REVERT_BACKUP_FILE" ]; then
+        cp -p "$NET_REVERT_BACKUP_FILE" "$NET_REVERT_TARGET_FILE"
+    else
+        rm -f "$NET_REVERT_TARGET_FILE"
+    fi
+    systemctl restart systemd-networkd
+}
+
+network_apply_networkd() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6" d
+    local file
+    file=$(network_networkd_target "$iface") || return 1
+    mkdir -p /etc/systemd/network || return 1
+    # Сложные секции требуют сохранения маршрутов/адресов отдельным редактором.
+    if grep -qE '^\[(Route|Address)\]' "$NET_BACKEND_FILE"; then
+        echo "${colors[r]}В $NET_BACKEND_FILE есть отдельные Route/Address-секции; автоматическая замена IPv4 отменена.${colors[x]}"
+        return 1
+    fi
+    local tmp dhcp_mode old_dhcp
+    old_dhcp=$(awk -F= '/^\[/ {section=($0 == "[Network]")} section && $1 == "DHCP" {v=$2} END {print v}' "$NET_BACKEND_FILE")
+    dhcp_mode="no"
+    case "$old_dhcp" in yes|ipv6) dhcp_mode="ipv6" ;; esac
+    if [ "$mode" = "dhcp" ]; then
+        if [ "$dhcp_mode" = "ipv6" ]; then dhcp_mode="yes"; else dhcp_mode="ipv4"; fi
+    fi
+    NET_REVERT_TARGET_FILE="$file"
+    NET_REVERT_BACKUP_FILE=""
+    [ -f "$file" ] && NET_REVERT_BACKUP_FILE=$(backup_file "$file")
+    tmp=$(mktemp)
+    # Сохраняем IPv6 и остальные параметры применённого .network.
+    awk '
+        /^\[/ {section=($0 == "[Network]")}
+        section && /^(DHCP|DNS)=/ {next}
+        section && /^(Address|Gateway)=/ && index($0, ":") == 0 {next}
+        {print}
+    ' "$NET_BACKEND_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+    {
+        echo
+        echo "[Network]"
+        echo "DHCP=$dhcp_mode"
+        if [ "$mode" != "dhcp" ]; then
+            echo "Address=${ip}/${cidr}"
+            [ -n "$gw" ] && echo "Gateway=${gw}"
+            for d in $dns; do
+                echo "DNS=${d}"
+            done
+        fi
+    } >> "$tmp"
+    mv "$tmp" "$file" || return 1
+    chmod 600 "$file"
+    if ! systemctl restart systemd-networkd; then
+        echo "${colors[r]}Ошибка перезапуска systemd-networkd.${colors[x]}"
+        network_revert_networkd
+        return 1
+    fi
+    if [ "$running_via_ssh" -eq 1 ]; then
+        network_confirm_or_rollback network_revert_networkd
+    fi
+}
+
+
+
+# --- /etc/network/interfaces ---
+network_cidr_to_netmask() {
+    local cidr="$1" i mask="" full_octets partial
+    full_octets=$((cidr / 8))
+    partial=$((cidr % 8))
+    for ((i = 0; i < 4; i++)); do
+        if [ "$i" -lt "$full_octets" ]; then
+            mask+="255"
+        elif [ "$i" -eq "$full_octets" ] && [ "$partial" -gt 0 ]; then
+            mask+=$((256 - 2 ** (8 - partial)))
+        else
+            mask+="0"
+        fi
+        [ "$i" -lt 3 ] && mask+="."
+    done
+    echo "$mask"
+}
+
+network_revert_interfaces() {
+    if [ -n "$NET_REVERT_BACKUP_FILE" ] && [ -f "$NET_REVERT_BACKUP_FILE" ]; then
+        cp -p "$NET_REVERT_BACKUP_FILE" "$NET_REVERT_TARGET_FILE"
+        ifdown "$NET_REVERT_IFACE" 2>/dev/null
+        ifup "$NET_REVERT_IFACE" 2>/dev/null
+    fi
+}
+
+network_apply_interfaces() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
+    local file="$NET_BACKEND_FILE" tmp d use_resolvectl_hook=0
+    NET_REVERT_TARGET_FILE="$file"
+    NET_REVERT_IFACE="$iface"
+    NET_REVERT_BACKUP_FILE=$(backup_file "$file")
+    # На Debian 12+ /etc/resolv.conf обычно симлинк на stub-resolv.conf
+    # systemd-resolved. dns-nameservers в этом случае ifupdown'ом молча
+    # игнорируется (нет хука resolvconf), а прямая перезапись resolv.conf
+    # ничего не даст — резолвинг всё равно идёт через 127.0.0.53. Регистрируем
+    # DNS для интерфейса через resolvectl хуком post-up, чтобы это применялось
+    # и сейчас, и при каждом следующем ifup (в т.ч. после перезагрузки).
+    if [ "$mode" != "dhcp" ] && [ -n "$dns" ] && [ -L /etc/resolv.conf ] \
+        && command_exists resolvectl && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        use_resolvectl_hook=1
+    fi
+    tmp=$(mktemp)
+    awk -v iface="$iface" '
+        BEGIN {skip=0}
+        $1 == "iface" {
+            skip=($2 == iface && $3 == "inet")
+            if (skip) next
+        }
+        $1 == "auto" || $1 == "allow-hotplug" {
+            skip=0
+            line=$1; count=0
+            for (i=2; i<=NF; i++)
+                if ($i != iface) {line=line " " $i; count++}
+            if (count) print line
+            next
+        }
+        $1 == "source" || $1 == "source-directory" {skip=0}
+        !skip {print}
+    ' "$file" > "$tmp"
+    {
+        echo ""
+        echo "auto ${iface}"
+        if [ "$mode" = "dhcp" ]; then
+            echo "iface ${iface} inet dhcp"
+        else
+            echo "iface ${iface} inet static"
+            echo "    address ${ip}"
+            echo "    netmask $(network_cidr_to_netmask "$cidr")"
+            [ -n "$gw" ] && echo "    gateway ${gw}"
+            if [ -n "$dns" ]; then
+                echo "    dns-nameservers ${dns}"
+                if [ "$use_resolvectl_hook" -eq 1 ]; then
+                    echo "    post-up resolvectl dns ${iface} ${dns}"
+                    echo "    post-up resolvectl domain ${iface} '~.'"
+                fi
+            fi
+        fi
+    } >> "$tmp"
+    mv "$tmp" "$file"
+    if ! { ifdown "$iface" 2>/dev/null; ifup "$iface"; }; then
+        echo "${colors[r]}Ошибка применения через ifup/ifdown.${colors[x]}"
+        network_revert_interfaces
+        return 1
+    fi
+    if [ "$use_resolvectl_hook" -eq 1 ]; then
+        # Подстраховка на случай, если post-up по какой-то причине не сработал
+        # (например, ifup не пересоздавал линк, а просто освежил адрес).
+        resolvectl dns "$iface" $dns >/dev/null 2>&1
+        resolvectl domain "$iface" '~.' >/dev/null 2>&1
+    elif [ "$mode" != "dhcp" ] && [ -n "$dns" ] && [ ! -L /etc/resolv.conf ]; then
+        # Классический ifupdown без systemd-resolved и без пакета resolvconf:
+        # dns-nameservers молча игнорируется, а dhclient при выходе из DHCP
+        # чистит свои старые записи — /etc/resolv.conf остаётся пустым.
+        # Прописываем DNS напрямую как страховку.
+        backup_file /etc/resolv.conf >/dev/null
+        {
+            for d in $dns; do
+                echo "nameserver $d"
+            done
+        } > /etc/resolv.conf
+    fi
+    if [ "$running_via_ssh" -eq 1 ]; then
+        network_confirm_or_rollback network_revert_interfaces
+    fi
+}
+
+

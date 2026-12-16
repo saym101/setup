@@ -1,0 +1,39 @@
+
+# =========================================================
+# 12. ВНЕШНИЕ УСТАНОВЩИКИ
+# =========================================================
+setup_lamp() {
+echo "${colors[g]}Настройка LAMP/LEMP${colors[x]}"
+local lamp_dir="${PWD}"
+local lamp_script="${lamp_dir}/lamp.sh"
+# Скачиваем если нет или предлагаем обновить
+if [ -f "$lamp_script" ]; then
+echo "${colors[y]}Найден существующий lamp.sh: $lamp_script${colors[x]}"
+if confirm "${colors[y]}Скачать актуальную версию с GitHub?${colors[x]}" "n"; then
+if wget -q --timeout=30 -O "${lamp_script}.new" "$LAMP_URL" 2>/dev/null && [ -s "${lamp_script}.new" ]; then
+cp "$lamp_script" "${lamp_script}.bak_${DATE}"
+mv "${lamp_script}.new" "$lamp_script"
+echo "${colors[g]}Обновлён. Старая версия: ${lamp_script}.bak_${DATE}${colors[x]}"
+else
+rm -f "${lamp_script}.new"
+echo "${colors[r]}Ошибка загрузки. Используем существующий скрипт.${colors[x]}"
+fi
+fi
+else
+echo "${colors[c]}Скачиваю lamp.sh с GitHub...${colors[x]}"
+if wget -q --timeout=30 -O "$lamp_script" "$LAMP_URL" 2>/dev/null && [ -s "$lamp_script" ]; then
+echo "${colors[g]}Загружено: $lamp_script${colors[x]}"
+else
+rm -f "$lamp_script"
+echo "${colors[r]}Ошибка загрузки lamp.sh с GitHub.${colors[x]}"
+echo "${colors[y]}Проверьте доступ к: $LAMP_URL${colors[x]}"
+return 1
+fi
+fi
+chmod +x "$lamp_script"
+echo ""
+echo "${colors[g]}Запуск lamp.sh...${colors[x]}"
+echo "${colors[c]}Скрипт останется в: $lamp_script${colors[x]}"
+echo ""
+bash "$lamp_script"
+}
