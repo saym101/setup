@@ -1,0 +1,3 @@
+# Скрипты исполняются на Linux (Debian/Ubuntu).
+# Рабочая копия и репозиторий — всегда LF, независимо от core.autocrlf на Windows.
+*.sh text eol=lf
