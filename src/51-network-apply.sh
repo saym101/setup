@@ -1,16 +1,62 @@
 # --- Подтверждение с автоматическим откатом (для операций через SSH) ---
+# Если SSH-сессия оборвётся, скрипт получит SIGHUP и не успеет вернуть
+# конфигурацию. Поэтому откат запускается отдельным процессом (setsid —
+# переживает SIGHUP), который через 120 секунд проверит маркер подтверждения
+# и при его отсутствии выполнит откат сам.
+NET_ROLLBACK_DIR="${NET_ROLLBACK_DIR:-/run}"
+NET_ROLLBACK_MARKER="$NET_ROLLBACK_DIR/setup-sh-netrollback-ok"
+
+network_schedule_rollback() {
+    local revert_func="$1" script="$NET_ROLLBACK_DIR/setup-sh-netrollback-$$.sh"
+    rm -f "$NET_ROLLBACK_MARKER"
+    {
+        echo '#!/bin/bash'
+        # Ждём столько же, сколько интерактивное подтверждение.
+        echo 'sleep 120'
+        printf '[ ! -f %q ] || exit 0\n' "$NET_ROLLBACK_MARKER"
+        echo 'exec >>/var/log/setup-sh-net-rollback.log 2>&1'
+        printf 'echo "[$(date "+%%F %%T")] avtomaticheskiy otkat: %s"\n' "$revert_func"
+        declare -f "$revert_func"
+        printf 'NET_REVERT_NM_CONN=%q\n' "$NET_REVERT_NM_CONN"
+        printf 'NET_REVERT_NM_METHOD=%q\n' "$NET_REVERT_NM_METHOD"
+        printf 'NET_REVERT_NM_ADDR=%q\n' "$NET_REVERT_NM_ADDR"
+        printf 'NET_REVERT_NM_GW=%q\n' "$NET_REVERT_NM_GW"
+        printf 'NET_REVERT_NM_DNS=%q\n' "$NET_REVERT_NM_DNS"
+        printf 'NET_REVERT_BACKUP_FILE=%q\n' "$NET_REVERT_BACKUP_FILE"
+        printf 'NET_REVERT_TARGET_FILE=%q\n' "$NET_REVERT_TARGET_FILE"
+        printf 'NET_REVERT_IFACE=%q\n' "$NET_REVERT_IFACE"
+        printf '%s\n' "$revert_func"
+        printf 'rm -f %q\n' "$script"
+    } > "$script" || return 1
+    chmod 700 "$script"
+    if command_exists setsid; then
+        setsid "$script" </dev/null >/dev/null 2>&1 &
+    else
+        nohup "$script" </dev/null >/dev/null 2>&1 &
+    fi
+    echo "${colors[y]}Страховка включена: если связь оборвётся, через 120с конфигурация откатится сама.${colors[x]}"
+}
+
+network_cancel_rollback() {
+    touch "$NET_ROLLBACK_MARKER" 2>/dev/null || true
+    rm -f "$NET_ROLLBACK_DIR"/setup-sh-netrollback-*.sh 2>/dev/null || true
+}
+
 network_confirm_or_rollback() {
     local revert_func="$1" _confirm_input
     echo
     echo "${colors[y]}Изменения применены.${colors[x]}"
     echo "${colors[y]}Если соединение работает — нажмите Enter в течение 120 секунд, чтобы подтвердить.${colors[x]}"
-    echo "${colors[y]}Если ничего не нажать, будет выполнен откат к предыдущей конфигурации.${colors[x]}"
+    echo "${colors[y]}Если ничего не нажать (или связь оборвётся), будет выполнен откат.${colors[x]}"
+    network_schedule_rollback "$revert_func"
     if read -r -t 120 -p "Подтвердить [Enter]: " _confirm_input; then
+        network_cancel_rollback
         echo "${colors[g]}Изменения подтверждены.${colors[x]}"
         return 0
     else
         echo
         echo "${colors[r]}Тайм-аут истёк. Выполняется откат...${colors[x]}"
+        network_cancel_rollback
         "$revert_func"
         return 1
     fi
@@ -109,12 +155,42 @@ network_netplan_write_override() {
 }
 
 
+# Откат всех yaml-файлов netplan к копии, снятой перед изменением.
+# Нужен, потому что strip_foreign_key правит чужие файлы на месте: при ошибке
+# netplan generate/try одного удаления нашего оверрайда недостаточно.
+network_netplan_restore_dir() {
+    local backup_dir="$1" target_dir="${2:-/etc/netplan}" f base
+    for f in "$backup_dir"/*.yaml; do
+        [ -f "$f" ] || continue
+        cp -p "$f" "$target_dir/${f##*/}" || return 1
+    done
+    for f in "$target_dir"/*.yaml; do
+        [ -f "$f" ] || continue
+        base="${f##*/}"
+        [ -f "$backup_dir/$base" ] && continue
+        case "$base" in
+            9[0-9]-setup-sh-*) rm -f "$f" ;;
+        esac
+    done
+    return 0
+}
+
+
 network_apply_netplan() {
     local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
     local backup_dir file errfile yaml
     backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$backup_dir"
-    cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null
+    cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null || true
+    # cloud-init при следующей загрузке перегенерирует 50-cloud-init.yaml и
+    # вернёт старую сеть. Отключаем управление сетью cloud-init, если он есть.
+    if [ -d /etc/cloud/cloud.cfg.d ] && [ -f /etc/cloud/cloud.cfg ]; then
+        local ci_cfg="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
+        if [ ! -f "$ci_cfg" ]; then
+            printf 'network: {config: disabled}\n' > "$ci_cfg" && chmod 600 "$ci_cfg" &&
+                echo "${colors[y]}cloud-init: управление сетью отключено ($ci_cfg).${colors[x]}"
+        fi
+    fi
     # Netplan читает все YAML, включая файлы установщика и cloud-init.
     for yaml in /etc/netplan/*.yaml; do
         [ -f "$yaml" ] || continue
@@ -133,17 +209,21 @@ network_apply_netplan() {
     if ! netplan generate 2>"$errfile"; then
         echo "${colors[r]}Ошибка в конфигурации netplan:${colors[x]}"
         cat "$errfile"
-        rm -f "$file"
+        # Возвращаем ВСЕ yaml, включая чужие: strip выше уже закомментировал
+        # gateway4/nameservers, и без отката маршрут мог бы пропасть.
+        network_netplan_restore_dir "$backup_dir"
+        netplan apply >/dev/null 2>&1 || true
         return 1
     fi
     echo "${colors[y]}Backup сохранён в: $backup_dir${colors[x]}"
     echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
     if netplan try --timeout 120; then
         echo "${colors[g]}Конфигурация применена и подтверждена.${colors[x]}"
+        echo "${colors[c]}Файл: $file; бэкап: $backup_dir${colors[x]}"
         return 0
     else
         echo "${colors[r]}Изменения отклонены или произошёл откат.${colors[x]}"
-        rm -f "$file"
+        network_netplan_restore_dir "$backup_dir"
         netplan apply
         return 1
     fi
