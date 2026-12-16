@@ -113,12 +113,57 @@ validate_hostname() {
     [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]
 }
 
+# Храним не более трёх копий на конфиг: самую первую (конфиг по умолчанию,
+# каким он был до первого изменения) и две последние (перед двумя последними
+# изменениями). Старые копии из середины удаляются.
+BACKUP_KEEP_OLDEST=1
+BACKUP_KEEP_RECENT=2
+
+prune_file_backups() {
+    local file="$1"
+    local keep_oldest="${2:-$BACKUP_KEEP_OLDEST}"
+    local keep_recent="${3:-$BACKUP_KEEP_RECENT}"
+    local -a backups=()
+    local total i limit
+    mapfile -t backups < <(compgen -G "${file}.bak_*" | LC_ALL=C sort)
+    total=${#backups[@]}
+    limit=$((keep_oldest + keep_recent))
+    [ "$total" -le "$limit" ] && return 0
+    for ((i = keep_oldest; i < total - keep_recent; i++)); do
+        rm -f -- "${backups[$i]}"
+    done
+    return 0
+}
+
+prune_backup_dirs() {
+    local parent="$1" pattern="$2"
+    local keep_oldest="${3:-$BACKUP_KEEP_OLDEST}"
+    local keep_recent="${4:-$BACKUP_KEEP_RECENT}"
+    local -a dirs=()
+    local total i limit
+    mapfile -t dirs < <(compgen -G "${parent}/${pattern}" | LC_ALL=C sort)
+    total=${#dirs[@]}
+    limit=$((keep_oldest + keep_recent))
+    [ "$total" -le "$limit" ] && return 0
+    for ((i = keep_oldest; i < total - keep_recent; i++)); do
+        [ -d "${dirs[$i]}" ] && rm -rf -- "${dirs[$i]}"
+    done
+    return 0
+}
+
 backup_file() {
-    local file="$1" backup
+    local file="$1" backup base n=1
     [ -f "$file" ] || return 1
     mkdir -p "$BACKUP_DIR"
-    backup="${file}.bak_$(date +%Y%m%d_%H%M%S)"
+    base="${file}.bak_$(date +%Y%m%d_%H%M%S)"
+    backup="$base"
+    # Несколько изменений в одну секунду не должны затирать ту же копию.
+    while [ -e "$backup" ]; do
+        backup="${base}_${n}"
+        n=$((n + 1))
+    done
     if cp -p "$file" "$backup"; then
+        prune_file_backups "$file"
         echo "$backup"
         return 0
     fi

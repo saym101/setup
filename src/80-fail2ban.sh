@@ -488,7 +488,7 @@ COMMUNIGATE_UNIT
                                     conflict_file=$(find_rule_by_port "$conflict_port")
                                     if [ -n "$conflict_file" ] && [ -f "$conflict_file" ]; then
                                         echo "${colors[c]}Удаляем правило с портом $conflict_port: $conflict_file${colors[x]}"
-                                        cp "$conflict_file" "${conflict_file}_${DATE}.backup"
+                                        backup_file "$conflict_file" >/dev/null 2>&1 || true
                                         remove_jail_for_port "$conflict_file" "$conflict_port"
                                         if ! grep -qE '^[[:space:]]*\[[^]]+\]' "$conflict_file" 2>/dev/null; then
                                             rm -f "$conflict_file"
@@ -508,7 +508,7 @@ COMMUNIGATE_UNIT
                 fi
 
                 local rule_file="${local_jail_d}/${jail_name}.conf"
-                [ -f "$rule_file" ] && cp "$rule_file" "${rule_file}_${DATE}.bak"
+                [ -f "$rule_file" ] && backup_file "$rule_file" >/dev/null 2>&1 || true
                 {
                     echo "[${jail_name}]"
                     echo "enabled = true"

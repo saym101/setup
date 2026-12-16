@@ -687,8 +687,14 @@ ufw_backup() {
     mkdir -p "$UFW_BACKUP_DIR"
     local dest
     dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)"
+    local bn=1
+    while [ -e "$dest" ]; do
+        dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)_${bn}"
+        bn=$((bn + 1))
+    done
     mkdir -p "$dest"
     if cp -p /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/before.rules /etc/ufw/after.rules "$dest/" 2>/dev/null; then
+        prune_backup_dirs "$UFW_BACKUP_DIR" "ufw_backup_*"
         # Политики и параметры forwarding живут не в rules-файлах.
         cp -p /etc/default/ufw "$dest/default_ufw" 2>/dev/null || true
         cp -p /etc/ufw/sysctl.conf "$dest/sysctl.conf" 2>/dev/null || true

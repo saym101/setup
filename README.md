@@ -116,6 +116,9 @@ Off by default. Private key material (e.g. the PPK dump during SSH key setup) is
 ```
 This writes `setup_YYYY-MM-DD.log` (mode 600) in the current directory. Delete it once you're done.
 
+### Backups
+For each config at most three copies are kept: the oldest one (the default config as it was before the first change) and the two most recent copies of previous changes. Older middle copies are pruned automatically. The same limit applies to netplan snapshots (`/root/.setup_backups/netplan_*`) and UFW backups (`/root/.setup_backups/ufw/*`).
+
 ### User Creation
 When adding a new user, the script generates a temporary file in the `./login` directory containing the username, password, and paths to SSH keys. **Remember to download these and delete the file from the server!**
 

@@ -53,9 +53,13 @@ setup_chrony() {
                 return
             fi
         fi
-        local backup_file
-        backup_file="/etc/chrony/chrony.conf.bak_$(date +%Y%m%d_%H%M%S)"
-        cp /etc/chrony/chrony.conf "$backup_file"
+        local backup_path
+        backup_path=$(backup_file /etc/chrony/chrony.conf 2>/dev/null) || backup_path=""
+        if [ -z "$backup_path" ]; then
+            backup_path="/etc/chrony/chrony.conf.bak_$(date +%Y%m%d_%H%M%S)"
+            cp /etc/chrony/chrony.conf "$backup_path"
+            prune_file_backups /etc/chrony/chrony.conf
+        fi
         local temp_conf
         temp_conf=$(mktemp)
         grep -v "^pool" /etc/chrony/chrony.conf > "$temp_conf"
@@ -65,7 +69,7 @@ setup_chrony() {
         mv "$temp_conf" /etc/chrony/chrony.conf
         chmod 644 /etc/chrony/chrony.conf
         if systemctl restart chrony; then
-            echo "${colors[y]}NTP-серверы обновлены. Бэкап конфига: $backup_file${colors[x]}"
+            echo "${colors[y]}NTP-серверы обновлены. Бэкап конфига: $backup_path${colors[x]}"
         else
             echo "${colors[r]}Ошибка при перезапуске Chrony.${colors[x]}"
         fi

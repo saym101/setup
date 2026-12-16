@@ -11,9 +11,15 @@ if [ -f "$lamp_script" ]; then
 echo "${colors[y]}Найден существующий lamp.sh: $lamp_script${colors[x]}"
 if confirm "${colors[y]}Скачать актуальную версию с GitHub?${colors[x]}" "n"; then
 if wget -q --timeout=30 -O "${lamp_script}.new" "$LAMP_URL" 2>/dev/null && [ -s "${lamp_script}.new" ]; then
-cp "$lamp_script" "${lamp_script}.bak_${DATE}"
+local lamp_backup
+lamp_backup=$(backup_file "$lamp_script" 2>/dev/null) || lamp_backup=""
+if [ -z "$lamp_backup" ]; then
+lamp_backup="${lamp_script}.bak_${DATE}"
+cp "$lamp_script" "$lamp_backup"
+prune_file_backups "$lamp_script"
+fi
 mv "${lamp_script}.new" "$lamp_script"
-echo "${colors[g]}Обновлён. Старая версия: ${lamp_script}.bak_${DATE}${colors[x]}"
+echo "${colors[g]}Обновлён. Старая версия: ${lamp_backup}${colors[x]}"
 else
 rm -f "${lamp_script}.new"
 echo "${colors[r]}Ошибка загрузки. Используем существующий скрипт.${colors[x]}"

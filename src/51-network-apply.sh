@@ -180,8 +180,14 @@ network_apply_netplan() {
     local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
     local backup_dir file errfile yaml
     backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)"
+    local bn=1
+    while [ -e "$backup_dir" ]; do
+        backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)_${bn}"
+        bn=$((bn + 1))
+    done
     mkdir -p "$backup_dir"
     cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null || true
+    prune_backup_dirs "$BACKUP_DIR" "netplan_*"
     # cloud-init при следующей загрузке перегенерирует 50-cloud-init.yaml и
     # вернёт старую сеть. Отключаем управление сетью cloud-init, если он есть.
     if [ -d /etc/cloud/cloud.cfg.d ] && [ -f /etc/cloud/cloud.cfg ]; then

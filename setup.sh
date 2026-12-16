@@ -248,12 +248,57 @@ validate_hostname() {
     [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]
 }
 
+# Храним не более трёх копий на конфиг: самую первую (конфиг по умолчанию,
+# каким он был до первого изменения) и две последние (перед двумя последними
+# изменениями). Старые копии из середины удаляются.
+BACKUP_KEEP_OLDEST=1
+BACKUP_KEEP_RECENT=2
+
+prune_file_backups() {
+    local file="$1"
+    local keep_oldest="${2:-$BACKUP_KEEP_OLDEST}"
+    local keep_recent="${3:-$BACKUP_KEEP_RECENT}"
+    local -a backups=()
+    local total i limit
+    mapfile -t backups < <(compgen -G "${file}.bak_*" | LC_ALL=C sort)
+    total=${#backups[@]}
+    limit=$((keep_oldest + keep_recent))
+    [ "$total" -le "$limit" ] && return 0
+    for ((i = keep_oldest; i < total - keep_recent; i++)); do
+        rm -f -- "${backups[$i]}"
+    done
+    return 0
+}
+
+prune_backup_dirs() {
+    local parent="$1" pattern="$2"
+    local keep_oldest="${3:-$BACKUP_KEEP_OLDEST}"
+    local keep_recent="${4:-$BACKUP_KEEP_RECENT}"
+    local -a dirs=()
+    local total i limit
+    mapfile -t dirs < <(compgen -G "${parent}/${pattern}" | LC_ALL=C sort)
+    total=${#dirs[@]}
+    limit=$((keep_oldest + keep_recent))
+    [ "$total" -le "$limit" ] && return 0
+    for ((i = keep_oldest; i < total - keep_recent; i++)); do
+        [ -d "${dirs[$i]}" ] && rm -rf -- "${dirs[$i]}"
+    done
+    return 0
+}
+
 backup_file() {
-    local file="$1" backup
+    local file="$1" backup base n=1
     [ -f "$file" ] || return 1
     mkdir -p "$BACKUP_DIR"
-    backup="${file}.bak_$(date +%Y%m%d_%H%M%S)"
+    base="${file}.bak_$(date +%Y%m%d_%H%M%S)"
+    backup="$base"
+    # Несколько изменений в одну секунду не должны затирать ту же копию.
+    while [ -e "$backup" ]; do
+        backup="${base}_${n}"
+        n=$((n + 1))
+    done
     if cp -p "$file" "$backup"; then
+        prune_file_backups "$file"
         echo "$backup"
         return 0
     fi
@@ -565,9 +610,13 @@ setup_chrony() {
                 return
             fi
         fi
-        local backup_file
-        backup_file="/etc/chrony/chrony.conf.bak_$(date +%Y%m%d_%H%M%S)"
-        cp /etc/chrony/chrony.conf "$backup_file"
+        local backup_path
+        backup_path=$(backup_file /etc/chrony/chrony.conf 2>/dev/null) || backup_path=""
+        if [ -z "$backup_path" ]; then
+            backup_path="/etc/chrony/chrony.conf.bak_$(date +%Y%m%d_%H%M%S)"
+            cp /etc/chrony/chrony.conf "$backup_path"
+            prune_file_backups /etc/chrony/chrony.conf
+        fi
         local temp_conf
         temp_conf=$(mktemp)
         grep -v "^pool" /etc/chrony/chrony.conf > "$temp_conf"
@@ -577,7 +626,7 @@ setup_chrony() {
         mv "$temp_conf" /etc/chrony/chrony.conf
         chmod 644 /etc/chrony/chrony.conf
         if systemctl restart chrony; then
-            echo "${colors[y]}NTP-серверы обновлены. Бэкап конфига: $backup_file${colors[x]}"
+            echo "${colors[y]}NTP-серверы обновлены. Бэкап конфига: $backup_path${colors[x]}"
         else
             echo "${colors[r]}Ошибка при перезапуске Chrony.${colors[x]}"
         fi
@@ -1837,8 +1886,14 @@ network_apply_netplan() {
     local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
     local backup_dir file errfile yaml
     backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)"
+    local bn=1
+    while [ -e "$backup_dir" ]; do
+        backup_dir="$BACKUP_DIR/netplan_$(date +%Y%m%d_%H%M%S)_${bn}"
+        bn=$((bn + 1))
+    done
     mkdir -p "$backup_dir"
     cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null || true
+    prune_backup_dirs "$BACKUP_DIR" "netplan_*"
     # cloud-init при следующей загрузке перегенерирует 50-cloud-init.yaml и
     # вернёт старую сеть. Отключаем управление сетью cloud-init, если он есть.
     if [ -d /etc/cloud/cloud.cfg.d ] && [ -f /etc/cloud/cloud.cfg ]; then
@@ -3969,8 +4024,14 @@ ufw_backup() {
     mkdir -p "$UFW_BACKUP_DIR"
     local dest
     dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)"
+    local bn=1
+    while [ -e "$dest" ]; do
+        dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)_${bn}"
+        bn=$((bn + 1))
+    done
     mkdir -p "$dest"
     if cp -p /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/before.rules /etc/ufw/after.rules "$dest/" 2>/dev/null; then
+        prune_backup_dirs "$UFW_BACKUP_DIR" "ufw_backup_*"
         # Политики и параметры forwarding живут не в rules-файлах.
         cp -p /etc/default/ufw "$dest/default_ufw" 2>/dev/null || true
         cp -p /etc/ufw/sysctl.conf "$dest/sysctl.conf" 2>/dev/null || true
@@ -4853,7 +4914,7 @@ COMMUNIGATE_UNIT
                                     conflict_file=$(find_rule_by_port "$conflict_port")
                                     if [ -n "$conflict_file" ] && [ -f "$conflict_file" ]; then
                                         echo "${colors[c]}Удаляем правило с портом $conflict_port: $conflict_file${colors[x]}"
-                                        cp "$conflict_file" "${conflict_file}_${DATE}.backup"
+                                        backup_file "$conflict_file" >/dev/null 2>&1 || true
                                         remove_jail_for_port "$conflict_file" "$conflict_port"
                                         if ! grep -qE '^[[:space:]]*\[[^]]+\]' "$conflict_file" 2>/dev/null; then
                                             rm -f "$conflict_file"
@@ -4873,7 +4934,7 @@ COMMUNIGATE_UNIT
                 fi
 
                 local rule_file="${local_jail_d}/${jail_name}.conf"
-                [ -f "$rule_file" ] && cp "$rule_file" "${rule_file}_${DATE}.bak"
+                [ -f "$rule_file" ] && backup_file "$rule_file" >/dev/null 2>&1 || true
                 {
                     echo "[${jail_name}]"
                     echo "enabled = true"
@@ -5773,9 +5834,15 @@ if [ -f "$lamp_script" ]; then
 echo "${colors[y]}Найден существующий lamp.sh: $lamp_script${colors[x]}"
 if confirm "${colors[y]}Скачать актуальную версию с GitHub?${colors[x]}" "n"; then
 if wget -q --timeout=30 -O "${lamp_script}.new" "$LAMP_URL" 2>/dev/null && [ -s "${lamp_script}.new" ]; then
-cp "$lamp_script" "${lamp_script}.bak_${DATE}"
+local lamp_backup
+lamp_backup=$(backup_file "$lamp_script" 2>/dev/null) || lamp_backup=""
+if [ -z "$lamp_backup" ]; then
+lamp_backup="${lamp_script}.bak_${DATE}"
+cp "$lamp_script" "$lamp_backup"
+prune_file_backups "$lamp_script"
+fi
 mv "${lamp_script}.new" "$lamp_script"
-echo "${colors[g]}Обновлён. Старая версия: ${lamp_script}.bak_${DATE}${colors[x]}"
+echo "${colors[g]}Обновлён. Старая версия: ${lamp_backup}${colors[x]}"
 else
 rm -f "${lamp_script}.new"
 echo "${colors[r]}Ошибка загрузки. Используем существующий скрипт.${colors[x]}"
