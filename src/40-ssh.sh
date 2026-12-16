@@ -482,7 +482,7 @@ ssh_wait_for_port() {
 change_ssh_port() {
     echo "${colors[g]}Изменение порта SSH${colors[x]}"
     echo "Текущий настроенный порт: $ssh_port"
-    read -r -p "Введите новый порт (1-65535, 0 — случайный 1025-49150, Enter — отмена): " new_port_input
+    read -r -p "Введите новый порт (1-65535, 0 — случайный 1025-49150, Enter — отмена): " new_port_input || return 0
 
     local new_port socket_active=0 old_port effective_ports
     if [ -z "$new_port_input" ]; then

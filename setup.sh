@@ -1186,7 +1186,7 @@ ssh_wait_for_port() {
 change_ssh_port() {
     echo "${colors[g]}Изменение порта SSH${colors[x]}"
     echo "Текущий настроенный порт: $ssh_port"
-    read -r -p "Введите новый порт (1-65535, 0 — случайный 1025-49150, Enter — отмена): " new_port_input
+    read -r -p "Введите новый порт (1-65535, 0 — случайный 1025-49150, Enter — отмена): " new_port_input || return 0
 
     local new_port socket_active=0 old_port effective_ports
     if [ -z "$new_port_input" ]; then
@@ -2183,9 +2183,13 @@ network_configure_ipv4() {
     read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr || return 1
     [ -n "$new_cidr" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_cidr="${new_cidr:-$cur_cidr}"
-    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw || return 1
-    [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
-    new_gw="${new_gw:-$cur_gw}"
+    if [ -n "$cur_gw" ]; then
+        read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw || return 1
+        [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+        new_gw="${new_gw:-$cur_gw}"
+    else
+        read -r -p "Gateway (можно пусто — без шлюза): " new_gw || return 1
+    fi
     read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns || return 1
     [ -n "$new_dns" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_dns="${new_dns:-$cur_dns}"

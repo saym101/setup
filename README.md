@@ -19,12 +19,13 @@ A full network-configuration submenu that never assumes `eth0` and never guesses
 * **Detection limits:** validating Netplan source YAML requires `python3` and `python3-yaml` (normal Netplan dependencies). Ethernet definitions must match an individual interface. Shared networkd files without exact `Name=interface`, native networkd drop-ins, separate `[Route]`/`[Address]` sections during IPv4 changes, and ambiguous configuration sources are not rewritten automatically; the reason is displayed.
 * Startup displays the OS from `/etc/os-release` and warns about releases outside the target list. OS detection does not choose the network backend. Isolated checks: `bash tests/network-backend.sh setup.sh` (requires Python with PyYAML).
 * Static IPv4 / DHCP toggle, gateway, multi-server DNS (add/edit/remove), IPv6 (SLAAC/DHCPv6/static/disable), static routes, MTU, MAC address change (specific or random), DHCP client-id normalization, per-interface up/down, and a network service restart.
-* **DNS survives the DHCP→static switch:** on the classic `interfaces` backend without the `resolvconf` package, `dns-nameservers` is silently ignored by ifupdown, and on systemd-resolved systems (Debian 13+) DNS is additionally registered via `resolvectl` — without this the server was left without DNS after switching to a static IP.
-* **Disabling IPv6 survives reboots and doesn't get reverted by the network service:** persisted via `/etc/sysctl.d` plus the backend's own config (`nmcli ipv6.method`, a netplan override, `systemd-networkd`) — a bare `sysctl -w` isn't enough, since NetworkManager/netplan/networkd re-enable IPv6 on their own at the next reconnect.
+* **DNS changes only apply to static IPv4:** on DHCP the address and DNS come from the DHCP server, so the script refuses to change DNS and tells you to switch to static first (previously "change DNS" silently turned a DHCP interface static). On static interfaces DNS survives reboots and is registered via `resolvectl` on systemd-resolved systems.
+* **IPv6 works on every backend:** disabling survives reboots and isn't reverted by the network service (persisted via `/etc/sysctl.d` plus `nmcli ipv6.method`, a netplan override, `systemd-networkd`); static IPv6 is written for netplan (`accept-ra: false`), NetworkManager and `systemd-networkd` (`Address=`/`Gateway=`, `DHCP=ipv4`, `IPv6AcceptRA=false`) — previously networkd did not write the address or gateway at all.
 * **DHCP client-id normalization:** cloud-init/Proxmox images send a DUID instead of the plain MAC to the DHCP server by default (showing up as a long hex string in your router's lease table) — this menu item forces the client-id back to the MAC for any backend.
 * Full diagnostics submenu: `ip addr/link/route`, gateway/DNS checks, ping, open local ports, active connections, remote TCP port check.
 * Hostname configuration lives here.
-* **Safety net:** Netplan changes apply via `netplan try` (automatic rollback if not confirmed within 120s); other backends get a manual confirm-or-revert-from-backup window. Any change to IP/gateway/interface state made over an active SSH session shows an explicit warning before it's applied.
+* **Safety net:** Netplan changes apply via `netplan try` (automatic rollback if not confirmed within 120s); on failure every yaml file is restored from the backup, and cloud-init network management is disabled. Other backends get a confirmation window plus a detached watchdog (`setsid`) that reverts the change even if the SSH session drops (SIGHUP). Any change to IP/gateway/interface state made over an active SSH session shows an explicit warning before it's applied.
+* **Menu UX:** menus no longer clear the screen, so network info, listening ports and UFW rules stay visible after returning from a submenu; empty input or Ctrl-D in any menu goes one step back (exits from the main menu), and UFW rule submenus show the current numbered rules in their header.
 
 ### 🌍 NTP
 Timezone and `chrony` (NTP) configuration share one submenu. Item 4 shows the time, timezone, configured `server`/`pool`/`peer` directives with options (`chronyd -p`, expanding `include`/`confdir`), `sourcedir` directories, and a separate list of current `chronyc sources`.
@@ -35,7 +36,7 @@ Main menu item 5 manages root SSH access:
 
 | Item | Action |
 |---|---|
-| 1 | Generate a new RSA pair (4096 bits), authorize it and prepare PPK when available |
+| 1 | Generate a new ed25519 pair, authorize it and prepare PPK when available |
 | 2 | Verify/repair existing key authentication without generating another pair |
 | 3 | List authorized key fingerprints/comments and revoke a selected key |
 | 4 | Enable root password login while retaining all keys |
@@ -44,17 +45,17 @@ Main menu item 5 manages root SSH access:
 
 * Paste the complete `.pub` line or PuTTYgen OpenSSH public-key text: `ssh-rsa AAAA... comment`, `ssh-ed25519 AAAA...`, etc., **without abbreviating it**. Private keys, PEM and PPK inputs are rejected; your private key stays on your computer.
 * Imports are validated by `ssh-keygen`. SHA256 fingerprint deduplication prevents a different comment from adding the same key again and preserves existing restrictions.
-* Each new pair has a separate `/root/.ssh/<hostname>-<timestamp>-<suffix>/id_rsa` path. Generating twice within one second never overwrites old files or revokes earlier keys.
+* Each new pair has a separate `/root/.ssh/<hostname>-<timestamp>-<suffix>/id_ed25519` path. Generating twice within one second never overwrites old files or revokes earlier keys.
 * Private content is displayed only directly on the interactive terminal, bypassing `--log`/redirection. Without a terminal, SFTP download paths are shown. After copying, only the new pair's private files can be removed from the server; its public key remains authorized.
 * The menu manages `/root/.ssh/authorized_keys`. Each existing-list update creates a unique `authorized_keys.bak_<timestamp>_<suffix>` and prints its path. Revocation removes every entry for the selected key, including duplicates, while preserving other keys and comments. Key-pair files are not deleted. CAs/AuthorizedKeysCommand and other authorization sources are outside this menu's scope.
 * The last key cannot be revoked with password login disabled. First enable it with item 4, verify a **separate new root password login**, then confirm revocation. Set an unlocked root password with `passwd root` first if necessary.
 * To rotate a key, generate/import the replacement, verify a new login with it, and only then revoke the old key. The old key remains usable until revoked; reimport its public part to restore access.
-* Password authentication is disabled only after confirming a separate key login. Key mode uses `PermitRootLogin prohibit-password` and `AuthenticationMethods publickey`, disabling passwords/keyboard-interactive. Item 4 enables passwords plus keys (`AuthenticationMethods any`) while retaining keyboard-interactive disabled. MFA is not automatically downgraded.
+* Password authentication is disabled only after confirming a separate key login. Key mode uses `PermitRootLogin prohibit-password` and `AuthenticationMethods publickey`, disabling passwords/keyboard-interactive. Item 4 enables passwords plus keys (`AuthenticationMethods any`) while retaining keyboard-interactive disabled. MFA is not automatically downgraded. On OpenSSH < 8.7 (Ubuntu 20.04) the script uses `ChallengeResponseAuthentication` instead of the unsupported `KbdInteractiveAuthentication`.
 * Managed policy is `/etc/ssh/sshd_config.setup-key-auth`, included first. Checks cover `sshd -t`, global settings and the current root Match context; other contexts may differ. Applying policy reloads the service without recreating `ssh.socket`, with configuration rollback on failure. Custom `-f`/`-o` arguments require manual review.
 * Checks: `bash tests/ssh-auth.sh setup.sh` and `bash tests/ssh-keys.sh setup.sh`. Real temporary RSA/Ed25519 keys are used; the SSH service is simulated. Always verify a new connection before closing the working session.
 
 * **SSH port change** goes through a full safety pipeline: validates the new port, checks nothing else is already listening on it, backs up `sshd_config`, test-loads the new config with `sshd -T`, only restarts SSH if that test passes, and automatically restores the backup on any failure. If UFW is active, it offers to open the new port before the change takes effect.
-* When `ssh.socket` is active, the script runs `daemon-reload` and recreates the socket and service; standalone `ssh.service` mode is preserved. Success requires an actual SSH listener verified with `ss`; on failure the script attempts configuration rollback and checks the restored port. Verify external access in a separate SSH session; provider firewall rules are not checked automatically.
+* When `ssh.socket` is active, the script reads the port from the socket and writes a `ListenStream=` drop-in, runs `daemon-reload` and recreates the socket and service; standalone `ssh.service` mode is preserved. Success requires an actual SSH listener verified with `ss`; on failure the script attempts configuration rollback and checks the restored port. Verify external access in a separate SSH session; provider firewall rules are not checked automatically.
 * Run isolated regression checks without touching real services: `bash tests/ssh-port.sh setup.sh`.
 * The script tracks the **configured** SSH port separately from the port your **current session** is actually using, and warns whenever they diverge (e.g. right after a port change) — so a stale session doesn't trick you into locking yourself out.
 
@@ -136,6 +137,19 @@ The script encourages best practices and actively resists SSH lockouts:
 ---
 
 ## 📋 Requirements
-* **OS:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS. Other versions are untested — their support has either already ended or is about to.
+* **OS:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 20.04 / 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS. Other versions are untested — their support has either already ended or is about to.
 * **Privileges:** Root access
 * Network module auto-detects whatever backend is installed (Netplan / NetworkManager / systemd-networkd / ifupdown) — no extra packages required beyond what your OS already ships with.
+
+---
+
+## 🧩 Development
+
+Sources are split into `src/*.sh` modules; the published `setup.sh` is built from them:
+
+```bash
+./build.sh          # rebuild setup.sh from src/*.sh
+./build.sh --check  # verify setup.sh matches src/*.sh (for CI)
+```
+
+Edit only files under `src/`, then run `./build.sh`. The result is still a single self-contained file, so the one-line `wget .../setup.sh` install is unchanged.
