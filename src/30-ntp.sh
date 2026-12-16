@@ -152,17 +152,14 @@ run_time_sync() {
         return
     fi
     chronyc -a makestep
-    # chrony выбирает источник не мгновенно — ждём до 20 с
-    local i
-    for i in $(seq 1 10); do
-        if chronyc tracking 2>/dev/null | grep -q '^Leap status *: *Normal'; then
-            echo "${colors[g]}[OK] Время синхронизировано.${colors[x]}"
-            echo
-            timedatectl
-            return
-        fi
-        sleep 2
-    done
+    # chronyc waitsync сам ждёт, пока chrony не выберет источник и не
+    # скорректирует время; "Leap status: Normal" этого не гарантирует.
+    if chronyc waitsync 10 1 >/dev/null 2>&1; then
+        echo "${colors[g]}[OK] Время синхронизировано.${colors[x]}"
+        echo
+        timedatectl
+        return
+    fi
     echo "${colors[r]}[FAIL] Время не синхронизировано.${colors[x]}"
     echo "Проверьте источники (пункт 4) и доступность NTP-серверов (UDP 123)."
     echo

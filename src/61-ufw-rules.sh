@@ -6,7 +6,7 @@ ufw_delete_rule() {
         echo
         ufw status numbered
         echo
-        read -r -p "Номер правила для удаления (Enter — назад): " num
+        read -r -p "Номер правила для удаления (Enter — назад): " num || return
         [ -z "$num" ] && return
         if [[ ! "$num" =~ ^[0-9]+$ ]]; then
             echo "${colors[r]}Некорректный номер.${colors[x]}"
@@ -352,15 +352,26 @@ ufw_outgoing_menu() {
 # --- Routed / Forward ---
 ufw_route_rule() {
     local action="$1" src dst iface_in iface_out port cmd
-    read -r -p "Source (CIDR, можно пусто = any): " src
-    read -r -p "Destination (CIDR, можно пусто = any): " dst
-    network_select_interface; iface_in="$NET_SELECTED_IFACE"
-    read -r -p "Out interface (можно пусто): " iface_out
-    read -r -p "Порт (можно пусто): " port
+    read -r -p "Source CIDR (пусто = any, 0 — отмена): " src || return 0
+    [ "$src" = "0" ] && return 0
+    read -r -p "Destination CIDR (пусто = any): " dst || return 0
+    network_select_interface || return 0
+    iface_in="$NET_SELECTED_IFACE"
+    read -r -p "Out interface (можно пусто): " iface_out || return 0
+    read -r -p "Порт (можно пусто, 0 — отмена): " port || return 0
+    [ "$port" = "0" ] && return 0
 
     if [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" != "1" ]; then
         echo "${colors[y]}IP forwarding сейчас отключён. Routed-правила UFW не будут иметь эффекта, пока forwarding не включён.${colors[x]}"
-        confirm_dangerous "Включить net.ipv4.ip_forward?" && sysctl -w net.ipv4.ip_forward=1
+        if confirm_dangerous "Включить net.ipv4.ip_forward (постоянно)?"; then
+            sysctl -w net.ipv4.ip_forward=1
+            printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/70-setup-sh-ip-forward.conf
+            if [ -f /etc/default/ufw ] && grep -qE '^[[:space:]]*DEFAULT_FORWARD_POLICY=' /etc/default/ufw; then
+                backup_file /etc/default/ufw >/dev/null
+                sed -i 's/^[[:space:]]*DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+                echo "${colors[y]}UFW: DEFAULT_FORWARD_POLICY=ACCEPT (иначе routed-правила не работают).${colors[x]}"
+            fi
+        fi
     fi
 
     cmd=(ufw route "$action")
@@ -555,7 +566,8 @@ ufw_set_default_policies() {
     echo "1. Incoming"
     echo "2. Outgoing"
     echo "3. Routed"
-    read -r -p "Что изменить: " which
+    read -r -p "Что изменить (Enter — отмена): " which || return
+    [ -n "$which" ] || return
     case "$which" in
         1) target="incoming" ;;
         2) target="outgoing" ;;
@@ -565,7 +577,8 @@ ufw_set_default_policies() {
     echo "1. allow"
     echo "2. deny"
     echo "3. reject"
-    read -r -p "Новая политика: " pc
+    read -r -p "Новая политика (Enter — отмена): " pc || return
+    [ -n "$pc" ] || return
     case "$pc" in
         1) policy="allow" ;;
         2) policy="deny" ;;
@@ -613,8 +626,8 @@ ufw_rule_builder() {
     [ -z "$s" ] && return 0
     case "$s" in
         1) src="any" ;;
-        2) read -r -p "Source IP: " src; { validate_ipv4 "$src" || validate_ipv6 "$src"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
-        3) read -r -p "Source CIDR: " src; validate_cidr "$src" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
+        2) read -r -p "Source IP (Enter — отмена): " src || return 0; [ -n "$src" ] || return 0; { validate_ipv4 "$src" || validate_ipv6 "$src"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
+        3) read -r -p "Source CIDR (Enter — отмена): " src || return 0; [ -n "$src" ] || return 0; validate_cidr "$src" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
     esac
 
@@ -623,17 +636,17 @@ ufw_rule_builder() {
     [ -z "$ds" ] && return 0
     case "$ds" in
         1) dst="any" ;;
-        2) read -r -p "Destination IP: " dst; { validate_ipv4 "$dst" || validate_ipv6 "$dst"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
-        3) read -r -p "Destination CIDR: " dst; validate_cidr "$dst" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
+        2) read -r -p "Destination IP (Enter — отмена): " dst || return 0; [ -n "$dst" ] || return 0; { validate_ipv4 "$dst" || validate_ipv6 "$dst"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
+        3) read -r -p "Destination CIDR (Enter — отмена): " dst || return 0; [ -n "$dst" ] || return 0; validate_cidr "$dst" || { echo "${colors[r]}Некорректный CIDR.${colors[x]}"; return; } ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
     esac
 
-    read -r -p "Source port (можно пусто): " sport
+    read -r -p "Source port (можно пусто): " sport || return 0
     if [ -n "$sport" ] && ! validate_port "$sport"; then echo "${colors[r]}Некорректный source port.${colors[x]}"; return; fi
-    read -r -p "Destination port (можно пусто): " dport
+    read -r -p "Destination port (можно пусто): " dport || return 0
     if [ -n "$dport" ] && ! validate_port "$dport"; then echo "${colors[r]}Некорректный destination port.${colors[x]}"; return; fi
-    read -r -p "Interface (можно пусто): " iface
-    read -r -p "Comment (можно пусто): " comment
+    read -r -p "Interface (можно пусто): " iface || return 0
+    read -r -p "Comment (можно пусто): " comment || return 0
 
     echo
     echo "${colors[y]}Будет добавлено правило:${colors[x]}"
@@ -676,6 +689,9 @@ ufw_backup() {
     dest="$UFW_BACKUP_DIR/ufw_backup_$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$dest"
     if cp -p /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/before.rules /etc/ufw/after.rules "$dest/" 2>/dev/null; then
+        # Политики и параметры forwarding живут не в rules-файлах.
+        cp -p /etc/default/ufw "$dest/default_ufw" 2>/dev/null || true
+        cp -p /etc/ufw/sysctl.conf "$dest/sysctl.conf" 2>/dev/null || true
         echo "${colors[g]}[OK] Резервная копия UFW создана: $dest${colors[x]}"
     else
         echo "${colors[r]}[ERROR] Не удалось создать полную резервную копию.${colors[x]}"
@@ -693,7 +709,8 @@ ufw_restore() {
         echo "$i. $(basename "$b")"
         ((i++))
     done
-    read -r -p "Номер резервной копии для восстановления: " num
+    read -r -p "Номер резервной копии для восстановления: " num || return
+    [ -n "$num" ] || return
     if [[ ! "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 1 ] || [ "$num" -gt "${#backups[@]}" ]; then
         echo "${colors[r]}Неверный номер.${colors[x]}"
         return
@@ -703,7 +720,9 @@ ufw_restore() {
         echo "${colors[y]}ВНИМАНИЕ: восстановление правил UFW из резервной копии может закрыть текущий доступ по SSH, если в бэкапе не было правила для порта $ssh_port.${colors[x]}"
     fi
     confirm_dangerous "Восстановить правила UFW из $chosen?" || return
-    cp -p "$chosen"/* /etc/ufw/ 2>/dev/null
+    cp -p "$chosen"/*.rules /etc/ufw/ 2>/dev/null
+    [ -f "$chosen/default_ufw" ] && cp -p "$chosen/default_ufw" /etc/default/ufw
+    [ -f "$chosen/sysctl.conf" ] && cp -p "$chosen/sysctl.conf" /etc/ufw/sysctl.conf
     ufw_run "Правила восстановлены и перезагружены." "Не удалось перезагрузить UFW после восстановления." ufw reload
 }
 

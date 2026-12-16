@@ -25,7 +25,7 @@ ufw_listening_ports() {
         esac
         proc=$(echo "$proc" | sed -n 's/.*(("\([^"]*\)".*/\1/p')
         printf "%s/%s\t%s\t%s\n" "$proto" "$port" "${proc:-?}" "$scope"
-    done | sort -t/ -k2,2n -u
+    done | sort -t/ -k2,2n -k1,1 | uniq
 }
 
 ufw_show_summary() {

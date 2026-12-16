@@ -67,7 +67,7 @@ software_install_list() {
     echo "${colors[r]}Предварительный список программ:${colors[x]}"
     echo "$list"
     while true; do
-        read -r -e -i "$list" -p "${colors[y]}Список программ можно изменить (добавить или удалить) или оставить как есть:${colors[x]} " user_input
+        read -r -e -i "$list" -p "${colors[y]}Список программ можно изменить (добавить или удалить) или оставить как есть:${colors[x]} " user_input || return 0
         [[ -n "$user_input" ]] && break
     done
     read -r -a pkg_array <<< "$user_input"

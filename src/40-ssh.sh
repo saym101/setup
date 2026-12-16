@@ -301,8 +301,8 @@ ssh_create_key_pair() {
     directory=$(dirname "$authorizedfile")
     safe_host="${currhostname//[^a-zA-Z0-9_.-]/_}"
     key_directory=$(mktemp -d "$directory/${safe_host:-host}-$(date +%Y%m%d_%H%M%S)-XXXXXX") || return 1
-    key_path="$key_directory/id_rsa"
-    if ! ssh-keygen -q -t rsa -b 4096 -C "$email" -f "$key_path" -N ""; then
+    key_path="$key_directory/id_ed25519"
+    if ! ssh-keygen -q -t ed25519 -C "$email" -f "$key_path" -N ""; then
         echo "${colors[r]}Ошибка генерации ключа. Каталог: $key_directory${colors[x]}"
         return 1
     fi

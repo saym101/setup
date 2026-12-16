@@ -138,6 +138,23 @@ setup_fail2ban() {
         return 0
     }
 
+    # Удалить не файл целиком, а только jail-секции, где задан этот порт.
+    # Иначе порт в jail.local уносил бы вместе с собой все остальные правила.
+    remove_jail_for_port() {
+        local file="$1" port="$2" removed=0 f section ports
+        while IFS=$'\t' read -r f section; do
+            [ "$f" = "$file" ] || continue
+            ports=$(jail_section_value "$file" "$section" port | tr ',' ' ')
+            if printf '%s\n' " $ports " | grep -qw -- "$port"; then
+                remove_jail_section "$file" "$section" && removed=1
+            fi
+        done < <(list_custom_jail_sections)
+        if [ "$removed" -eq 0 ]; then
+            echo "${colors[y]}Порт $port задан в $file вне пользовательской секции — удалите правило вручную.${colors[x]}"
+        fi
+        return 0
+    }
+
     mkdir -p "$local_jail_d"
 
     if [ ! -f "$local_jail" ]; then
@@ -234,7 +251,8 @@ FAIL2BAN_SSHD_OVERRIDE
         echo "5) Проверить настройки CommuniGate"
         echo "6) Выйти в главное меню"
         echo ""
-        read -r -p "Ваш выбор: " action_choice
+        read -r -p "Ваш выбор (Enter — назад): " action_choice || return 0
+        [ -z "$action_choice" ] && return 0
 
         case $action_choice in
             1)
@@ -245,7 +263,8 @@ FAIL2BAN_SSHD_OVERRIDE
                 echo "3) Почта (25, 465, 587)"
                 echo "4) CommuniGate Pro (WebAdmin 8010 / Webmail 8100 / свой порт)"
                 echo "5) Ввести порт вручную"
-                read -r -p "Выберите вариант (1-5): " port_choice
+                read -r -p "Выберите вариант (1-5, Enter — отмена): " port_choice || continue
+                [ -n "$port_choice" ] || continue
                 local jail_name="" jail_filter="" jail_port="" jail_log="" jail_backend="polling" setup_communigate=0 cg_service="" cg_choice="" cg_custom_type=""
                 local cg_filter_action="" cg_watcher_script_action="" cg_watcher_unit_action=""
                 case $port_choice in
@@ -271,23 +290,25 @@ FAIL2BAN_SSHD_OVERRIDE
                         echo "1) WebAdmin (HTTPA), порт по умолчанию 8010"
                         echo "2) Веб-интерфейс почты (HTTPU), порт по умолчанию 8100"
                         echo "3) Пользовательский порт"
-                        read -r -p "Выберите интерфейс (1-3): " cg_choice
+                        read -r -p "Выберите интерфейс (1-3, Enter — отмена): " cg_choice || continue
+                        [ -n "$cg_choice" ] || continue
                         case "$cg_choice" in
                             1)
                                 cg_service="HTTPA"
-                                read -r -p "Порт WebAdmin (Enter: 8010): " jail_port
+                                read -r -p "Порт WebAdmin (Enter: 8010): " jail_port || continue
                                 [ -z "$jail_port" ] && jail_port="8010"
                                 ;;
                             2)
                                 cg_service="HTTPU"
-                                read -r -p "Порт веб-интерфейса почты (Enter: 8100): " jail_port
+                                read -r -p "Порт веб-интерфейса почты (Enter: 8100): " jail_port || continue
                                 [ -z "$jail_port" ] && jail_port="8100"
                                 ;;
                             3)
-                                read -r -p "Введите порт CommuniGate: " jail_port
+                                read -r -p "Введите порт CommuniGate (Enter — отмена): " jail_port || continue
+                                [ -n "$jail_port" ] || continue
                                 echo "1) WebAdmin (HTTPA)"
                                 echo "2) Веб-интерфейс почты (HTTPU)"
-                                read -r -p "Какой интерфейс работает на этом порту (1-2): " cg_custom_type
+                                read -r -p "Какой интерфейс работает на этом порту (1-2): " cg_custom_type || continue
                                 case "$cg_custom_type" in
                                     1) cg_service="HTTPA" ;;
                                     2) cg_service="HTTPU" ;;
@@ -307,12 +328,13 @@ FAIL2BAN_SSHD_OVERRIDE
                         setup_communigate=1
                         ;;
                     5)
-                        read -r -p "Введите имя правила (латиница, напр. myapp): " jail_name
-                        [ -z "$jail_name" ] && jail_name="custom"
-                        read -r -p "Введите порт(ы) через запятую: " jail_port
-                        read -r -p "Путь к логу (напр. /var/log/syslog): " jail_log
+                        read -r -p "Введите имя правила (латиница, напр. myapp; Enter — отмена): " jail_name || continue
+                        [ -n "$jail_name" ] || continue
+                        read -r -p "Введите порт(ы) через запятую: " jail_port || continue
+                        [ -n "$jail_port" ] || continue
+                        read -r -p "Путь к логу (напр. /var/log/syslog): " jail_log || continue
                         [ -z "$jail_log" ] && jail_log="/var/log/syslog"
-                        read -r -p "Имя фильтра Fail2Ban (без .conf): " jail_filter
+                        read -r -p "Имя фильтра Fail2Ban (без .conf): " jail_filter || continue
                         [ -z "$jail_filter" ] && jail_filter="$jail_name"
                         jail_filter="${jail_filter%.conf}"
                         ;;
@@ -349,7 +371,7 @@ FAIL2BAN_SSHD_OVERRIDE
                         {
                             printf '%s\n' '[Definition]'
                             printf '%s\n' "# CommuniGate $cg_service login failures"
-                            printf '%s\n' 'datepattern = ^%%H:%%M:%%S\.%%f'
+                            printf '%s\n' 'datepattern = ^%H:%M:%S\.%f'
                             printf '%s\n' "failregex = ^\\s*\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\s+\\d+\\s+$cg_service-\\d+\\(\\[<HOST>\\]:\\d+\\)\\s+failed to login as .+\\. Error Code=.*$"
                             printf '%s\n' 'ignoreregex ='
                         } > "$filter_temp" && chmod 644 "$filter_temp" && mv -f "$filter_temp" "$filter_file" || {
@@ -458,16 +480,19 @@ COMMUNIGATE_UNIT
                         echo "1) Заменить старое правило (удалить конфликтующее)"
                         echo "2) Добавить всё равно (риск конфликта)"
                         echo "3) Отменить"
-                        read -r -p "Ваш выбор: " conflict_choice
+                        read -r -p "Ваш выбор (Enter — отмена): " conflict_choice || { continue; }
                         case $conflict_choice in
                             1)
                                 for conflict_port in $conflicts; do
                                     local conflict_file
                                     conflict_file=$(find_rule_by_port "$conflict_port")
                                     if [ -n "$conflict_file" ] && [ -f "$conflict_file" ]; then
-                                        echo "${colors[c]}Удаляем: $conflict_file${colors[x]}"
+                                        echo "${colors[c]}Удаляем правило с портом $conflict_port: $conflict_file${colors[x]}"
                                         cp "$conflict_file" "${conflict_file}_${DATE}.backup"
-                                        rm "$conflict_file"
+                                        remove_jail_for_port "$conflict_file" "$conflict_port"
+                                        if ! grep -qE '^[[:space:]]*\[[^]]+\]' "$conflict_file" 2>/dev/null; then
+                                            rm -f "$conflict_file"
+                                        fi
                                     fi
                                 done
                                 echo "${colors[g]}Конфликтующие правила удалены.${colors[x]}"
@@ -559,8 +584,10 @@ COMMUNIGATE_UNIT
                     echo "  $((i + 1))) $entry_file [$entry_jail]"
                 done
                 echo "  0) Отмена"
-                read -r -p "Введите номер: " del_choice
-                if [[ "$del_choice" =~ ^[0-9]+$ ]] && [ "$del_choice" -ge 1 ] && [ "$del_choice" -le "${#all_rule_entries[@]}" ]; then
+                read -r -p "Введите номер (Enter — отмена): " del_choice || continue
+                if [ -z "$del_choice" ]; then
+                    echo "${colors[c]}Отменено.${colors[x]}"
+                elif [[ "$del_choice" =~ ^[0-9]+$ ]] && [ "$del_choice" -ge 1 ] && [ "$del_choice" -le "${#all_rule_entries[@]}" ]; then
                     IFS=$'\t' read -r del_file del_jail <<< "${all_rule_entries[$((del_choice - 1))]}"
                     echo "${colors[y]}Будет удалена только секция [$del_jail] из файла:${colors[x]}"
                     echo "$del_file"
@@ -613,8 +640,10 @@ COMMUNIGATE_UNIT
                     echo "  $((i + 1))) [$entry_jail] — $entry_file"
                 done
                 echo "  0) Отмена"
-                read -r -p "Введите номер: " jail_choice
-                if [[ "$jail_choice" =~ ^[0-9]+$ ]] && [ "$jail_choice" -ge 1 ] && [ "$jail_choice" -le "${#all_rule_entries[@]}" ]; then
+                read -r -p "Введите номер (Enter — отмена): " jail_choice || continue
+                if [ -z "$jail_choice" ]; then
+                    echo "${colors[c]}Отменено.${colors[x]}"
+                elif [[ "$jail_choice" =~ ^[0-9]+$ ]] && [ "$jail_choice" -ge 1 ] && [ "$jail_choice" -le "${#all_rule_entries[@]}" ]; then
                     IFS=$'\t' read -r entry_file selected_jail <<< "${all_rule_entries[$((jail_choice - 1))]}"
                     configured_logpath=$(awk -v target="[$selected_jail]" '
                         /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
