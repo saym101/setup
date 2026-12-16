@@ -171,7 +171,7 @@ run_time_sync() {
 
 location_menu() {
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Настройка NTP ===${colors[x]}"
         echo
         echo "1. Установка Chrony"
@@ -180,7 +180,8 @@ location_menu() {
         echo "4. Время сервера, часовой пояс и источники синхронизации"
         echo "5. Запустить синхронизацию времени"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) install_chrony; pause_menu ;;
             2) setup_chrony; pause_menu ;;

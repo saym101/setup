@@ -10,7 +10,8 @@ network_interfaces_menu() {
         echo "2. Отключить интерфейс (down)"
         echo "3. Перезагрузить сеть"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1)
                 network_select_interface || { pause_menu; continue; }
@@ -96,7 +97,7 @@ network_restart() {
 network_diagnostics_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Диагностика сети ===${colors[x]}"
         echo "1. ip addr"
         echo "2. ip link"
@@ -111,7 +112,8 @@ network_diagnostics_menu() {
         echo "11. Показать DNS-конфигурацию"
         echo "12. Показать текущую SSH-сессию"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ip addr ;;
             2) ip link ;;
@@ -132,11 +134,13 @@ network_diagnostics_menu() {
                 fi
                 ;;
             6)
-                local target_ip; read -r -p "IP для ping: " target_ip
+                local target_ip; read -r -p "IP для ping: " target_ip || continue
+                [ -n "$target_ip" ] || continue
                 ping -c4 "$target_ip"
                 ;;
             7)
-                local target_host; read -r -p "Hostname для ping: " target_host
+                local target_host; read -r -p "Hostname для ping: " target_host || continue
+                [ -n "$target_host" ] || continue
                 ping -c4 "$target_host"
                 ;;
             8)
@@ -147,8 +151,10 @@ network_diagnostics_menu() {
                 ;;
             10)
                 local rhost rport
-                read -r -p "Хост: " rhost
-                read -r -p "Порт: " rport
+                read -r -p "Хост: " rhost || continue
+                [ -n "$rhost" ] || continue
+                read -r -p "Порт: " rport || continue
+                [ -n "$rport" ] || continue
                 if validate_port "$rport"; then
                     if timeout 3 bash -c "echo >/dev/tcp/$rhost/$rport" 2>/dev/null; then
                         echo "${colors[g]}[OK] Порт $rport на $rhost открыт.${colors[x]}"
@@ -180,18 +186,26 @@ setup_hostname() {
     current_hostname=$(hostname)
     echo "Текущее имя хоста: $current_hostname"
     if confirm "${colors[y]}Хотите изменить имя хоста?${colors[x]}" "n"; then
-        while true; do
-            read -r -p "Введите новое имя хоста: " new_hostname
-            if validate_hostname "$new_hostname"; then
-                break
-            else
-                echo "${colors[r]}Имя хоста должно содержать только буквы, цифры и дефисы, и не быть пустым.${colors[x]}"
-            fi
-        done
+        read -r -p "Введите новое имя хоста (Enter — назад): " new_hostname || return 0
+        [ -n "$new_hostname" ] || return 0
+        if ! validate_hostname "$new_hostname"; then
+            echo "${colors[r]}Имя хоста должно содержать только буквы, цифры и дефисы, и не быть пустым.${colors[x]}"
+            return 1
+        fi
         echo "$new_hostname" > /etc/hostname
-        sed -i "s/^127\.0\.1\.1[[:space:]]\+.*$/127.0.1.1\t$new_hostname/" /etc/hosts
         hostname "$new_hostname"
         currhostname="$new_hostname"
+        backup_file /etc/hosts >/dev/null
+        if grep -qE '^[[:space:]]*127\.0\.1\.1[[:space:]]' /etc/hosts; then
+            sed -i "s/^127\.0\.1\.1[[:space:]]\+.*$/127.0.1.1\t$new_hostname/" /etc/hosts
+        else
+            printf '127.0.1.1\t%s\n' "$new_hostname" >> /etc/hosts
+        fi
+        # cloud-init иначе вернёт старое имя при следующей загрузке.
+        if [ -d /etc/cloud/cloud.cfg.d ]; then
+            printf 'preserve_hostname: true\n' > /etc/cloud/cloud.cfg.d/99-setup-sh-preserve-hostname.cfg
+            echo "${colors[c]}cloud-init: preserve_hostname=true (имя не будет перезаписано при загрузке).${colors[x]}"
+        fi
         echo "${colors[y]}Имя хоста успешно изменено на $new_hostname.${colors[x]}"
     else
         echo "${colors[r]}Отмена изменения имени хоста.${colors[x]}"
@@ -202,7 +216,7 @@ setup_hostname() {
 network_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Настройка сети ===${colors[x]}"
         echo
         network_show_status
@@ -221,7 +235,8 @@ network_menu() {
         echo "12. Изменить hostname"
         echo "13. Диагностика сети"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) network_show_full_config; pause_menu ;;
             2) network_configure_ipv4; pause_menu ;;

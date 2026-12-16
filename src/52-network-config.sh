@@ -77,13 +77,18 @@ network_configure_ipv4() {
     fi
 
     local new_ip new_cidr new_gw new_dns
-    read -r -e -i "$cur_ip" -p "IPv4 [$cur_ip]: " new_ip
+    echo "${colors[c]}Enter — оставить значение в скобках; очистить поле и нажать Enter — отмена.${colors[x]}"
+    read -r -e -i "$cur_ip" -p "IPv4 [$cur_ip]: " new_ip || return 1
+    [ -n "$new_ip" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_ip="${new_ip:-$cur_ip}"
-    read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr
+    read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr || return 1
+    [ -n "$new_cidr" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_cidr="${new_cidr:-$cur_cidr}"
-    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw
+    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw || return 1
+    [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_gw="${new_gw:-$cur_gw}"
-    read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns
+    read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns || return 1
+    [ -n "$new_dns" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_dns="${new_dns:-$cur_dns}"
 
     if ! validate_ipv4 "$new_ip"; then
@@ -136,7 +141,8 @@ network_configure_dhcp() {
     local iface="$NET_SELECTED_IFACE" mode_choice
     echo "1. DHCP"
     echo "2. Static"
-    read -r -p "Выберите режим: " mode_choice
+    read -r -p "Выберите режим: " mode_choice || return
+    [ -n "$mode_choice" ] || return
     case "$mode_choice" in
         1)
             if [ "$running_via_ssh" -eq 1 ]; then
@@ -157,8 +163,19 @@ network_configure_gateway() {
 }
 
 # --- DNS ---
+# DNS меняем только для статического IPv4: на DHCP адрес и DNS выдает
+# DHCP-сервер, а "смена DNS" через наш оверрайд молча превращала бы
+# DHCP-интерфейс в статический.
 network_dns_apply() {
     local dns_list="$1" iface ip cidr gw addr cur_dns d
+    network_select_interface || return
+    iface="$NET_SELECTED_IFACE"
+    if network_iface_uses_dhcp "$iface"; then
+        echo "${colors[r]}Интерфейс $iface получает адрес по DHCP — DNS тоже приходят от DHCP-сервера.${colors[x]}"
+        echo "${colors[y]}Смена DNS здесь сделала бы интерфейс статическим. Сначала переключите его на${colors[x]}"
+        echo "${colors[y]}статику: «DHCP / статический IPv4» → 2. Static, затем повторите настройку DNS.${colors[x]}"
+        return 1
+    fi
     if [ -z "$dns_list" ]; then
         echo "${colors[r]}ВНИМАНИЕ: список DNS пуст. После применения сервер останется без DNS-серверов.${colors[x]}"
         confirm_dangerous "Продолжить без DNS?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
@@ -175,11 +192,11 @@ network_dns_apply() {
             break
         fi
     done
-    network_select_interface || return
-    iface="$NET_SELECTED_IFACE"
     addr=$(network_get_interface_ipv4 "$iface")
     ip="${addr%%/*}"
     cidr="${addr##*/}"
+    [ -n "$ip" ] || { echo "${colors[r]}У $iface нет IPv4-адреса — сначала настройте статический IPv4.${colors[x]}"; return 1; }
+    [ -n "$cidr" ] && [ "$cidr" != "$addr" ] || cidr=24
     gw=$(network_get_default_gateway)
     if network_apply_config "$iface" "static" "$ip" "$cidr" "$gw" "$dns_list"; then
         echo "${colors[g]}[OK] DNS обновлён: $dns_list${colors[x]}"
@@ -194,18 +211,21 @@ network_configure_dns() {
         echo
         echo "${colors[g]}=== Настройка DNS ===${colors[x]}"
         echo "Текущие DNS: $(network_get_dns)"
+        echo "${colors[c]}DNS меняются только для статического IPv4; на DHCP их выдаёт DHCP-сервер.${colors[x]}"
         echo "1. Показать DNS"
         echo "2. Добавить DNS"
         echo "3. Изменить DNS (весь список)"
         echo "4. Удалить DNS"
         echo "5. Восстановить предыдущие настройки"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) network_get_dns ;;
             2)
                 local new_dns_ip
-                read -r -p "IP DNS-сервера для добавления: " new_dns_ip
+                read -r -p "IP DNS-сервера для добавления: " new_dns_ip || continue
+                [ -n "$new_dns_ip" ] || continue
                 if validate_ipv4 "$new_dns_ip" || validate_ipv6 "$new_dns_ip"; then
                     network_dns_apply "$(echo "$(network_get_dns) $new_dns_ip" | xargs)"
                 else
@@ -216,7 +236,8 @@ network_configure_dns() {
                 local new_dns_list d ok=1 cur_dns_list
                 cur_dns_list=$(network_get_dns)
                 [ -z "$cur_dns_list" ] && cur_dns_list="1.1.1.1 8.8.8.8"
-                read -r -e -i "$cur_dns_list" -p "Новый список DNS через пробел: " new_dns_list
+                read -r -e -i "$cur_dns_list" -p "Новый список DNS через пробел: " new_dns_list || continue
+                [ -n "$new_dns_list" ] || continue
                 for d in $new_dns_list; do
                     { validate_ipv4 "$d" || validate_ipv6 "$d"; } || ok=0
                 done
@@ -228,7 +249,8 @@ network_configure_dns() {
                 ;;
             4)
                 local del_dns_ip remaining
-                read -r -p "IP DNS-сервера для удаления: " del_dns_ip
+                read -r -p "IP DNS-сервера для удаления: " del_dns_ip || continue
+                [ -n "$del_dns_ip" ] || continue
                 remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | tr '\n' ' ')
                 network_dns_apply "$remaining"
                 ;;
@@ -263,6 +285,8 @@ network_netplan_ipv6_write() {
             echo "      accept-ra: false"
             echo "      link-local: []"
         else
+            echo "      dhcp6: false"
+            echo "      accept-ra: false"
             echo "      addresses: [${ip6}/${prefix}]"
             if [ -n "$gw6" ]; then
                 echo "      routes:"
@@ -331,10 +355,44 @@ network_enable_ipv6() {
             ;;
         networkd)
             local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
-            [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+            [ -f "$netfile" ] || { echo "${colors[r]}Файл $netfile не найден.${colors[x]}"; return 1; }
+            backup_file "$netfile" >/dev/null
+            sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+            sed -i '/^\[Network\]/a LinkLocalAddressing=yes\nIPv6AcceptRA=true' "$netfile"
             systemctl restart systemd-networkd
             ;;
     esac
+}
+
+
+# systemd-networkd: статический IPv6 пишется в тот же .network, что и IPv4 —
+# Address=/Gateway= для IPv6 живут в секции [Network]. Раньше здесь только
+# удалялись строки автоконфигурации, и адрес/Gateway не записывались вовсе.
+network_networkd_ipv6_static_write() {
+    local iface="$1" ip6="$2" prefix="$3" gw6="$4" netfile
+    netfile=$(network_networkd_edit_file "$iface") || return 1
+    [ -f "$netfile" ] || { echo "${colors[r]}Файл $netfile не найден.${colors[x]}"; return 1; }
+    backup_file "$netfile" >/dev/null
+    # Убрать прошлые IPv6-адреса и IPv6-шлюзы, сохранив IPv4.
+    sed -i -E '/^[[:space:]]*Address=[^ ]*:/d; /^[[:space:]]*Gateway=[^ ]*:/d' "$netfile"
+    sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+    if grep -q '^DHCP=yes$' "$netfile"; then
+        sed -i 's/^DHCP=yes$/DHCP=ipv4/' "$netfile"
+    elif grep -q '^DHCP=ipv6$' "$netfile"; then
+        sed -i 's/^DHCP=ipv6$/DHCP=no/' "$netfile"
+    fi
+    if grep -q '^\[Network\]$' "$netfile"; then
+        sed -i "/^\[Network\]/a LinkLocalAddressing=ipv4\nIPv6AcceptRA=false\nAddress=${ip6}/${prefix}" "$netfile"
+        [ -n "$gw6" ] && sed -i "/^\[Network\]/a Gateway=${gw6}" "$netfile"
+    else
+        printf '\n[Network]\nLinkLocalAddressing=ipv4\nIPv6AcceptRA=false\nAddress=%s/%s\n' "$ip6" "$prefix" >> "$netfile"
+        [ -n "$gw6" ] && printf 'Gateway=%s\n' "$gw6" >> "$netfile"
+    fi
+    chmod 600 "$netfile"
+    if ! systemctl restart systemd-networkd; then
+        echo "${colors[r]}Ошибка перезапуска systemd-networkd.${colors[x]}"
+        return 1
+    fi
 }
 
 
@@ -346,17 +404,24 @@ network_configure_ipv6() {
     echo "1. Автоконфигурация (SLAAC/DHCPv6)"
     echo "2. Статический IPv6"
     echo "3. Отключить IPv6 на интерфейсе"
-    read -r -p "Выбор: " c
+    echo "0. Назад"
+    read -r -p "Выбор: " c || return 0
+    [ -z "$c" ] && return 0
     case "$c" in
         1)
             network_enable_ipv6 "$iface"
             ;;
         2)
             local new_ip6 new_prefix new_gw6
-            read -r -p "IPv6 адрес: " new_ip6
-            read -r -p "Префикс (0-128) [64]: " new_prefix
+            read -r -p "IPv6 адрес: " new_ip6 || return
+            [ -n "$new_ip6" ] || return
+            read -r -p "Префикс (0-128) [64]: " new_prefix || return
             new_prefix="${new_prefix:-64}"
-            read -r -p "Gateway IPv6 (можно пусто): " new_gw6
+            read -r -p "Gateway IPv6 (Enter — без шлюза): " new_gw6 || new_gw6=""
+            if [ -n "$new_gw6" ] && ! validate_ipv6 "$new_gw6"; then
+                echo "${colors[r]}Некорректный IPv6-gateway.${colors[x]}"
+                return
+            fi
             if ! validate_ipv6 "$new_ip6"; then
                 echo "${colors[r]}Некорректный IPv6.${colors[x]}"
                 return
@@ -375,7 +440,12 @@ network_configure_ipv6() {
                 networkmanager)
                     local conn; conn=$(network_nm_get_connection "$iface")
                     if [ -n "$conn" ]; then
-                        nmcli con mod "$conn" ipv6.method manual ipv6.addresses "${new_ip6}/${new_prefix}" ipv6.gateway "$new_gw6"
+                        nmcli con mod "$conn" ipv6.method manual ipv6.addresses "${new_ip6}/${new_prefix}"
+                        if [ -n "$new_gw6" ]; then
+                            nmcli con mod "$conn" ipv6.gateway "$new_gw6"
+                        else
+                            nmcli con mod "$conn" ipv6.gateway ""
+                        fi
                         nmcli con up "$conn" >/dev/null 2>&1
                     fi
                     ;;
@@ -384,8 +454,7 @@ network_configure_ipv6() {
                     netplan try --timeout 120
                     ;;
                 networkd)
-                    local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
-                    [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+                    network_networkd_ipv6_static_write "$iface" "$new_ip6" "$new_prefix" "$new_gw6"
                     ;;
                 *) echo "${colors[c]}Автоматическая настройка IPv6 для этого backend не реализована. При необходимости используйте 'ip -6 addr add' вручную.${colors[x]}" ;;
             esac
@@ -396,6 +465,7 @@ network_configure_ipv6() {
                 network_check_dns_health
             fi
             ;;
+        0) return ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
     esac
 }
@@ -403,11 +473,12 @@ network_configure_ipv6() {
 # --- Маршрутизация ---
 network_route_add() {
     local dest gw iface metric cmd
-    read -r -p "Destination (напр. 10.10.0.0/24 или default): " dest
-    read -r -p "Gateway: " gw
-    network_select_interface
+    read -r -p "Destination (напр. 10.10.0.0/24 или default): " dest || return
+    [ -n "$dest" ] || return
+    read -r -p "Gateway (можно пусто): " gw || return
+    network_select_interface || return
     iface="$NET_SELECTED_IFACE"
-    read -r -p "Metric (можно пусто): " metric
+    read -r -p "Metric (можно пусто): " metric || metric=""
 
     if [ "$dest" != "default" ] && ! validate_cidr "$dest"; then
         echo "${colors[r]}Некорректный destination.${colors[x]}"
@@ -435,7 +506,8 @@ network_route_add() {
 network_route_delete() {
     local num target
     ip route show | nl -w2 -s') '
-    read -r -p "Номер маршрута для удаления: " num
+    read -r -p "Номер маршрута для удаления: " num || return
+    [ -n "$num" ] || return
     target=$(ip route show | sed -n "${num}p")
     if [ -z "$target" ]; then
         echo "${colors[r]}Маршрут не найден.${colors[x]}"
@@ -462,7 +534,8 @@ network_routes_menu() {
         echo "2. Добавить статический маршрут"
         echo "3. Удалить статический маршрут"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ip route show ;;
             2) network_route_add ;;
@@ -479,7 +552,8 @@ network_change_mtu() {
     network_select_interface || return
     local iface="$NET_SELECTED_IFACE" cur_mtu new_mtu
     cur_mtu=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null)
-    read -r -p "Новый MTU для $iface [$cur_mtu]: " new_mtu
+    read -r -p "Новый MTU для $iface [$cur_mtu] (Enter — отмена): " new_mtu || return
+    [ -n "$new_mtu" ] || return
     new_mtu="${new_mtu:-$cur_mtu}"
     if [[ ! "$new_mtu" =~ ^[0-9]+$ ]] || [ "$new_mtu" -lt 68 ] || [ "$new_mtu" -gt 9000 ]; then
         echo "${colors[r]}Некорректное значение MTU (68-9000).${colors[x]}"
@@ -526,9 +600,10 @@ network_change_mac() {
     echo "1. Задать конкретный MAC-адрес"
     echo "2. Сгенерировать случайный MAC"
     echo "0. Назад"
-    read -r -p "Выбор: " mode
+    read -r -p "Выбор: " mode || return 0
+    [ -z "$mode" ] && return 0
     case "$mode" in
-        1) read -r -p "Новый MAC-адрес (XX:XX:XX:XX:XX:XX): " new_mac ;;
+        1) read -r -p "Новый MAC-адрес (XX:XX:XX:XX:XX:XX): " new_mac || return ;;
         2)
             new_mac=$(network_random_mac)
             echo "Сгенерирован: $new_mac"

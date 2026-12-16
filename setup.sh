@@ -154,7 +154,15 @@ confirm_dangerous() {
 }
 
 pause_menu() {
-    read -r -p "${colors[y]}Нажмите Enter для продолжения...${colors[x]}"
+    read -r -p "${colors[y]}Нажмите Enter для продолжения...${colors[x]}" || true
+}
+
+# Разделитель между экранами меню. Используется вместо clear в подменю:
+# при возврате из вложенного меню предыдущий вывод остаётся в прокрутке,
+# и видно, что было до изменения (актуально для сети и правил UFW).
+menu_break() {
+    echo
+    printf '%s\n' "------------------------------------------------------------"
 }
 
 command_exists() {
@@ -402,12 +410,13 @@ $optional_packages"
 software_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Установка ПО ===${colors[x]}"
         echo
         echo "1. Установить рекомендуемый набор (возможно изменить список вручную)"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) setup_software; pause_menu ;;
             0) return ;;
@@ -648,7 +657,7 @@ run_time_sync() {
 
 location_menu() {
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Настройка NTP ===${colors[x]}"
         echo
         echo "1. Установка Chrony"
@@ -657,7 +666,8 @@ location_menu() {
         echo "4. Время сервера, часовой пояс и источники синхронизации"
         echo "5. Запустить синхронизацию времени"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) install_chrony; pause_menu ;;
             2) setup_chrony; pause_menu ;;
@@ -1069,6 +1079,7 @@ setup_ssh_keys() {
         echo "5. Настроить свою пару ключей (вставить публичный ключ)"
         echo "0. Назад"
         read -r -p "Выбор: " choice || return 0
+        [ -z "$choice" ] && return 0
         case "$choice" in
             1) ssh_create_key_pair; pause_menu ;;
             2) ssh_enable_key_only; pause_menu ;;
@@ -1288,7 +1299,12 @@ network_select_interface() {
         return 0
     fi
     local choice
-    read -r -p "Выберите интерфейс (номер): " choice
+    read -r -p "Выберите интерфейс (номер): " choice || { NET_SELECTED_IFACE=""; return 1; }
+    if [ -z "$choice" ]; then
+        echo "${colors[c]}Отменено.${colors[x]}"
+        NET_SELECTED_IFACE=""
+        return 1
+    fi
     if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#NET_IFACES[@]}" ]; then
         NET_SELECTED_IFACE="${NET_IFACES[$((choice - 1))]}"
         return 0
@@ -1996,13 +2012,18 @@ network_configure_ipv4() {
     fi
 
     local new_ip new_cidr new_gw new_dns
-    read -r -e -i "$cur_ip" -p "IPv4 [$cur_ip]: " new_ip
+    echo "${colors[c]}Enter — оставить значение в скобках; очистить поле и нажать Enter — отмена.${colors[x]}"
+    read -r -e -i "$cur_ip" -p "IPv4 [$cur_ip]: " new_ip || return 1
+    [ -n "$new_ip" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_ip="${new_ip:-$cur_ip}"
-    read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr
+    read -r -e -i "$cur_cidr" -p "CIDR [$cur_cidr]: " new_cidr || return 1
+    [ -n "$new_cidr" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_cidr="${new_cidr:-$cur_cidr}"
-    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw
+    read -r -e -i "$cur_gw" -p "Gateway [$cur_gw]: " new_gw || return 1
+    [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_gw="${new_gw:-$cur_gw}"
-    read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns
+    read -r -e -i "$cur_dns" -p "DNS [$cur_dns]: " new_dns || return 1
+    [ -n "$new_dns" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
     new_dns="${new_dns:-$cur_dns}"
 
     if ! validate_ipv4 "$new_ip"; then
@@ -2055,7 +2076,8 @@ network_configure_dhcp() {
     local iface="$NET_SELECTED_IFACE" mode_choice
     echo "1. DHCP"
     echo "2. Static"
-    read -r -p "Выберите режим: " mode_choice
+    read -r -p "Выберите режим: " mode_choice || return
+    [ -n "$mode_choice" ] || return
     case "$mode_choice" in
         1)
             if [ "$running_via_ssh" -eq 1 ]; then
@@ -2076,8 +2098,19 @@ network_configure_gateway() {
 }
 
 # --- DNS ---
+# DNS меняем только для статического IPv4: на DHCP адрес и DNS выдает
+# DHCP-сервер, а "смена DNS" через наш оверрайд молча превращала бы
+# DHCP-интерфейс в статический.
 network_dns_apply() {
     local dns_list="$1" iface ip cidr gw addr cur_dns d
+    network_select_interface || return
+    iface="$NET_SELECTED_IFACE"
+    if network_iface_uses_dhcp "$iface"; then
+        echo "${colors[r]}Интерфейс $iface получает адрес по DHCP — DNS тоже приходят от DHCP-сервера.${colors[x]}"
+        echo "${colors[y]}Смена DNS здесь сделала бы интерфейс статическим. Сначала переключите его на${colors[x]}"
+        echo "${colors[y]}статику: «DHCP / статический IPv4» → 2. Static, затем повторите настройку DNS.${colors[x]}"
+        return 1
+    fi
     if [ -z "$dns_list" ]; then
         echo "${colors[r]}ВНИМАНИЕ: список DNS пуст. После применения сервер останется без DNS-серверов.${colors[x]}"
         confirm_dangerous "Продолжить без DNS?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
@@ -2094,11 +2127,11 @@ network_dns_apply() {
             break
         fi
     done
-    network_select_interface || return
-    iface="$NET_SELECTED_IFACE"
     addr=$(network_get_interface_ipv4 "$iface")
     ip="${addr%%/*}"
     cidr="${addr##*/}"
+    [ -n "$ip" ] || { echo "${colors[r]}У $iface нет IPv4-адреса — сначала настройте статический IPv4.${colors[x]}"; return 1; }
+    [ -n "$cidr" ] && [ "$cidr" != "$addr" ] || cidr=24
     gw=$(network_get_default_gateway)
     if network_apply_config "$iface" "static" "$ip" "$cidr" "$gw" "$dns_list"; then
         echo "${colors[g]}[OK] DNS обновлён: $dns_list${colors[x]}"
@@ -2113,18 +2146,21 @@ network_configure_dns() {
         echo
         echo "${colors[g]}=== Настройка DNS ===${colors[x]}"
         echo "Текущие DNS: $(network_get_dns)"
+        echo "${colors[c]}DNS меняются только для статического IPv4; на DHCP их выдаёт DHCP-сервер.${colors[x]}"
         echo "1. Показать DNS"
         echo "2. Добавить DNS"
         echo "3. Изменить DNS (весь список)"
         echo "4. Удалить DNS"
         echo "5. Восстановить предыдущие настройки"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) network_get_dns ;;
             2)
                 local new_dns_ip
-                read -r -p "IP DNS-сервера для добавления: " new_dns_ip
+                read -r -p "IP DNS-сервера для добавления: " new_dns_ip || continue
+                [ -n "$new_dns_ip" ] || continue
                 if validate_ipv4 "$new_dns_ip" || validate_ipv6 "$new_dns_ip"; then
                     network_dns_apply "$(echo "$(network_get_dns) $new_dns_ip" | xargs)"
                 else
@@ -2135,7 +2171,8 @@ network_configure_dns() {
                 local new_dns_list d ok=1 cur_dns_list
                 cur_dns_list=$(network_get_dns)
                 [ -z "$cur_dns_list" ] && cur_dns_list="1.1.1.1 8.8.8.8"
-                read -r -e -i "$cur_dns_list" -p "Новый список DNS через пробел: " new_dns_list
+                read -r -e -i "$cur_dns_list" -p "Новый список DNS через пробел: " new_dns_list || continue
+                [ -n "$new_dns_list" ] || continue
                 for d in $new_dns_list; do
                     { validate_ipv4 "$d" || validate_ipv6 "$d"; } || ok=0
                 done
@@ -2147,7 +2184,8 @@ network_configure_dns() {
                 ;;
             4)
                 local del_dns_ip remaining
-                read -r -p "IP DNS-сервера для удаления: " del_dns_ip
+                read -r -p "IP DNS-сервера для удаления: " del_dns_ip || continue
+                [ -n "$del_dns_ip" ] || continue
                 remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | tr '\n' ' ')
                 network_dns_apply "$remaining"
                 ;;
@@ -2182,6 +2220,8 @@ network_netplan_ipv6_write() {
             echo "      accept-ra: false"
             echo "      link-local: []"
         else
+            echo "      dhcp6: false"
+            echo "      accept-ra: false"
             echo "      addresses: [${ip6}/${prefix}]"
             if [ -n "$gw6" ]; then
                 echo "      routes:"
@@ -2250,10 +2290,44 @@ network_enable_ipv6() {
             ;;
         networkd)
             local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
-            [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+            [ -f "$netfile" ] || { echo "${colors[r]}Файл $netfile не найден.${colors[x]}"; return 1; }
+            backup_file "$netfile" >/dev/null
+            sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+            sed -i '/^\[Network\]/a LinkLocalAddressing=yes\nIPv6AcceptRA=true' "$netfile"
             systemctl restart systemd-networkd
             ;;
     esac
+}
+
+
+# systemd-networkd: статический IPv6 пишется в тот же .network, что и IPv4 —
+# Address=/Gateway= для IPv6 живут в секции [Network]. Раньше здесь только
+# удалялись строки автоконфигурации, и адрес/Gateway не записывались вовсе.
+network_networkd_ipv6_static_write() {
+    local iface="$1" ip6="$2" prefix="$3" gw6="$4" netfile
+    netfile=$(network_networkd_edit_file "$iface") || return 1
+    [ -f "$netfile" ] || { echo "${colors[r]}Файл $netfile не найден.${colors[x]}"; return 1; }
+    backup_file "$netfile" >/dev/null
+    # Убрать прошлые IPv6-адреса и IPv6-шлюзы, сохранив IPv4.
+    sed -i -E '/^[[:space:]]*Address=[^ ]*:/d; /^[[:space:]]*Gateway=[^ ]*:/d' "$netfile"
+    sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+    if grep -q '^DHCP=yes$' "$netfile"; then
+        sed -i 's/^DHCP=yes$/DHCP=ipv4/' "$netfile"
+    elif grep -q '^DHCP=ipv6$' "$netfile"; then
+        sed -i 's/^DHCP=ipv6$/DHCP=no/' "$netfile"
+    fi
+    if grep -q '^\[Network\]$' "$netfile"; then
+        sed -i "/^\[Network\]/a LinkLocalAddressing=ipv4\nIPv6AcceptRA=false\nAddress=${ip6}/${prefix}" "$netfile"
+        [ -n "$gw6" ] && sed -i "/^\[Network\]/a Gateway=${gw6}" "$netfile"
+    else
+        printf '\n[Network]\nLinkLocalAddressing=ipv4\nIPv6AcceptRA=false\nAddress=%s/%s\n' "$ip6" "$prefix" >> "$netfile"
+        [ -n "$gw6" ] && printf 'Gateway=%s\n' "$gw6" >> "$netfile"
+    fi
+    chmod 600 "$netfile"
+    if ! systemctl restart systemd-networkd; then
+        echo "${colors[r]}Ошибка перезапуска systemd-networkd.${colors[x]}"
+        return 1
+    fi
 }
 
 
@@ -2265,17 +2339,24 @@ network_configure_ipv6() {
     echo "1. Автоконфигурация (SLAAC/DHCPv6)"
     echo "2. Статический IPv6"
     echo "3. Отключить IPv6 на интерфейсе"
-    read -r -p "Выбор: " c
+    echo "0. Назад"
+    read -r -p "Выбор: " c || return 0
+    [ -z "$c" ] && return 0
     case "$c" in
         1)
             network_enable_ipv6 "$iface"
             ;;
         2)
             local new_ip6 new_prefix new_gw6
-            read -r -p "IPv6 адрес: " new_ip6
-            read -r -p "Префикс (0-128) [64]: " new_prefix
+            read -r -p "IPv6 адрес: " new_ip6 || return
+            [ -n "$new_ip6" ] || return
+            read -r -p "Префикс (0-128) [64]: " new_prefix || return
             new_prefix="${new_prefix:-64}"
-            read -r -p "Gateway IPv6 (можно пусто): " new_gw6
+            read -r -p "Gateway IPv6 (Enter — без шлюза): " new_gw6 || new_gw6=""
+            if [ -n "$new_gw6" ] && ! validate_ipv6 "$new_gw6"; then
+                echo "${colors[r]}Некорректный IPv6-gateway.${colors[x]}"
+                return
+            fi
             if ! validate_ipv6 "$new_ip6"; then
                 echo "${colors[r]}Некорректный IPv6.${colors[x]}"
                 return
@@ -2294,7 +2375,12 @@ network_configure_ipv6() {
                 networkmanager)
                     local conn; conn=$(network_nm_get_connection "$iface")
                     if [ -n "$conn" ]; then
-                        nmcli con mod "$conn" ipv6.method manual ipv6.addresses "${new_ip6}/${new_prefix}" ipv6.gateway "$new_gw6"
+                        nmcli con mod "$conn" ipv6.method manual ipv6.addresses "${new_ip6}/${new_prefix}"
+                        if [ -n "$new_gw6" ]; then
+                            nmcli con mod "$conn" ipv6.gateway "$new_gw6"
+                        else
+                            nmcli con mod "$conn" ipv6.gateway ""
+                        fi
                         nmcli con up "$conn" >/dev/null 2>&1
                     fi
                     ;;
@@ -2303,8 +2389,7 @@ network_configure_ipv6() {
                     netplan try --timeout 120
                     ;;
                 networkd)
-                    local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
-                    [ -f "$netfile" ] && sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
+                    network_networkd_ipv6_static_write "$iface" "$new_ip6" "$new_prefix" "$new_gw6"
                     ;;
                 *) echo "${colors[c]}Автоматическая настройка IPv6 для этого backend не реализована. При необходимости используйте 'ip -6 addr add' вручную.${colors[x]}" ;;
             esac
@@ -2315,6 +2400,7 @@ network_configure_ipv6() {
                 network_check_dns_health
             fi
             ;;
+        0) return ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
     esac
 }
@@ -2322,11 +2408,12 @@ network_configure_ipv6() {
 # --- Маршрутизация ---
 network_route_add() {
     local dest gw iface metric cmd
-    read -r -p "Destination (напр. 10.10.0.0/24 или default): " dest
-    read -r -p "Gateway: " gw
-    network_select_interface
+    read -r -p "Destination (напр. 10.10.0.0/24 или default): " dest || return
+    [ -n "$dest" ] || return
+    read -r -p "Gateway (можно пусто): " gw || return
+    network_select_interface || return
     iface="$NET_SELECTED_IFACE"
-    read -r -p "Metric (можно пусто): " metric
+    read -r -p "Metric (можно пусто): " metric || metric=""
 
     if [ "$dest" != "default" ] && ! validate_cidr "$dest"; then
         echo "${colors[r]}Некорректный destination.${colors[x]}"
@@ -2354,7 +2441,8 @@ network_route_add() {
 network_route_delete() {
     local num target
     ip route show | nl -w2 -s') '
-    read -r -p "Номер маршрута для удаления: " num
+    read -r -p "Номер маршрута для удаления: " num || return
+    [ -n "$num" ] || return
     target=$(ip route show | sed -n "${num}p")
     if [ -z "$target" ]; then
         echo "${colors[r]}Маршрут не найден.${colors[x]}"
@@ -2381,7 +2469,8 @@ network_routes_menu() {
         echo "2. Добавить статический маршрут"
         echo "3. Удалить статический маршрут"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ip route show ;;
             2) network_route_add ;;
@@ -2398,7 +2487,8 @@ network_change_mtu() {
     network_select_interface || return
     local iface="$NET_SELECTED_IFACE" cur_mtu new_mtu
     cur_mtu=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null)
-    read -r -p "Новый MTU для $iface [$cur_mtu]: " new_mtu
+    read -r -p "Новый MTU для $iface [$cur_mtu] (Enter — отмена): " new_mtu || return
+    [ -n "$new_mtu" ] || return
     new_mtu="${new_mtu:-$cur_mtu}"
     if [[ ! "$new_mtu" =~ ^[0-9]+$ ]] || [ "$new_mtu" -lt 68 ] || [ "$new_mtu" -gt 9000 ]; then
         echo "${colors[r]}Некорректное значение MTU (68-9000).${colors[x]}"
@@ -2445,9 +2535,10 @@ network_change_mac() {
     echo "1. Задать конкретный MAC-адрес"
     echo "2. Сгенерировать случайный MAC"
     echo "0. Назад"
-    read -r -p "Выбор: " mode
+    read -r -p "Выбор: " mode || return 0
+    [ -z "$mode" ] && return 0
     case "$mode" in
-        1) read -r -p "Новый MAC-адрес (XX:XX:XX:XX:XX:XX): " new_mac ;;
+        1) read -r -p "Новый MAC-адрес (XX:XX:XX:XX:XX:XX): " new_mac || return ;;
         2)
             new_mac=$(network_random_mac)
             echo "Сгенерирован: $new_mac"
@@ -2633,7 +2724,8 @@ network_interfaces_menu() {
         echo "2. Отключить интерфейс (down)"
         echo "3. Перезагрузить сеть"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1)
                 network_select_interface || { pause_menu; continue; }
@@ -2719,7 +2811,7 @@ network_restart() {
 network_diagnostics_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Диагностика сети ===${colors[x]}"
         echo "1. ip addr"
         echo "2. ip link"
@@ -2734,7 +2826,8 @@ network_diagnostics_menu() {
         echo "11. Показать DNS-конфигурацию"
         echo "12. Показать текущую SSH-сессию"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ip addr ;;
             2) ip link ;;
@@ -2755,11 +2848,13 @@ network_diagnostics_menu() {
                 fi
                 ;;
             6)
-                local target_ip; read -r -p "IP для ping: " target_ip
+                local target_ip; read -r -p "IP для ping: " target_ip || continue
+                [ -n "$target_ip" ] || continue
                 ping -c4 "$target_ip"
                 ;;
             7)
-                local target_host; read -r -p "Hostname для ping: " target_host
+                local target_host; read -r -p "Hostname для ping: " target_host || continue
+                [ -n "$target_host" ] || continue
                 ping -c4 "$target_host"
                 ;;
             8)
@@ -2770,8 +2865,10 @@ network_diagnostics_menu() {
                 ;;
             10)
                 local rhost rport
-                read -r -p "Хост: " rhost
-                read -r -p "Порт: " rport
+                read -r -p "Хост: " rhost || continue
+                [ -n "$rhost" ] || continue
+                read -r -p "Порт: " rport || continue
+                [ -n "$rport" ] || continue
                 if validate_port "$rport"; then
                     if timeout 3 bash -c "echo >/dev/tcp/$rhost/$rport" 2>/dev/null; then
                         echo "${colors[g]}[OK] Порт $rport на $rhost открыт.${colors[x]}"
@@ -2803,18 +2900,26 @@ setup_hostname() {
     current_hostname=$(hostname)
     echo "Текущее имя хоста: $current_hostname"
     if confirm "${colors[y]}Хотите изменить имя хоста?${colors[x]}" "n"; then
-        while true; do
-            read -r -p "Введите новое имя хоста: " new_hostname
-            if validate_hostname "$new_hostname"; then
-                break
-            else
-                echo "${colors[r]}Имя хоста должно содержать только буквы, цифры и дефисы, и не быть пустым.${colors[x]}"
-            fi
-        done
+        read -r -p "Введите новое имя хоста (Enter — назад): " new_hostname || return 0
+        [ -n "$new_hostname" ] || return 0
+        if ! validate_hostname "$new_hostname"; then
+            echo "${colors[r]}Имя хоста должно содержать только буквы, цифры и дефисы, и не быть пустым.${colors[x]}"
+            return 1
+        fi
         echo "$new_hostname" > /etc/hostname
-        sed -i "s/^127\.0\.1\.1[[:space:]]\+.*$/127.0.1.1\t$new_hostname/" /etc/hosts
         hostname "$new_hostname"
         currhostname="$new_hostname"
+        backup_file /etc/hosts >/dev/null
+        if grep -qE '^[[:space:]]*127\.0\.1\.1[[:space:]]' /etc/hosts; then
+            sed -i "s/^127\.0\.1\.1[[:space:]]\+.*$/127.0.1.1\t$new_hostname/" /etc/hosts
+        else
+            printf '127.0.1.1\t%s\n' "$new_hostname" >> /etc/hosts
+        fi
+        # cloud-init иначе вернёт старое имя при следующей загрузке.
+        if [ -d /etc/cloud/cloud.cfg.d ]; then
+            printf 'preserve_hostname: true\n' > /etc/cloud/cloud.cfg.d/99-setup-sh-preserve-hostname.cfg
+            echo "${colors[c]}cloud-init: preserve_hostname=true (имя не будет перезаписано при загрузке).${colors[x]}"
+        fi
         echo "${colors[y]}Имя хоста успешно изменено на $new_hostname.${colors[x]}"
     else
         echo "${colors[r]}Отмена изменения имени хоста.${colors[x]}"
@@ -2825,7 +2930,7 @@ setup_hostname() {
 network_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Настройка сети ===${colors[x]}"
         echo
         network_show_status
@@ -2844,7 +2949,8 @@ network_menu() {
         echo "12. Изменить hostname"
         echo "13. Диагностика сети"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) network_show_full_config; pause_menu ;;
             2) network_configure_ipv4; pause_menu ;;
@@ -2895,11 +3001,12 @@ ufw_select_protocol() {
     echo "3. TCP + UDP" >&2
     local p
     while true; do
-        read -r -p "Протокол: " p
+        read -r -p "Протокол: " p || return 1
+        [ -n "$p" ] || return 1
         case "$p" in
-            1) echo "tcp"; return ;;
-            2) echo "udp"; return ;;
-            3) echo "tcp+udp"; return ;;
+            1) echo "tcp"; return 0 ;;
+            2) echo "udp"; return 0 ;;
+            3) echo "tcp+udp"; return 0 ;;
             *) echo "${colors[r]}Неверный выбор. Введите 1, 2 или 3.${colors[x]}" >&2 ;;
         esac
     done
@@ -2989,7 +3096,8 @@ ufw_service_menu() {
         echo "5. Удалить UFW"
         echo "6. Подробный статус"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_enable ;;
             2) ufw_disable ;;
@@ -3070,71 +3178,70 @@ ufw_limit_port() {
     ufw_run "Порт ${1}/${2} ограничен (limit)" "Не удалось применить limit к ${1}/${2}" ufw limit "${1}/${2}"
 }
 
+# Краткий список действующих правил для заголовков подменю. Экраны больше не
+# очищаются, но правила полезно видеть и в самом подменю, а не только в сводке.
+ufw_rules_brief() {
+    local rules
+    rules=$(ufw status numbered 2>/dev/null | sed -n '/^\[/p')
+    if [ -n "$rules" ]; then
+        echo "${colors[c]}Действующие правила:${colors[x]}"
+        printf '%s\n' "$rules"
+    else
+        echo "${colors[c]}Правил пока нет.${colors[x]}"
+    fi
+}
+
 ufw_ports_menu() {
     local c port range proto comment
     while true; do
         echo
         echo "${colors[g]}=== Правила портов ===${colors[x]}"
+        ufw_rules_brief
+        echo
         echo "1. Разрешить порт"
         echo "2. Запретить порт"
         echo "3. Разрешить диапазон"
         echo "4. Запретить диапазон"
         echo "5. Удалить правило"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
-            1)
-                read -r -p "Порт (1-65535): " port
-                if validate_port "$port"; then
-                    proto=$(ufw_select_protocol)
-                    read -r -p "Комментарий (можно пусто): " comment
-                    if [ "$proto" = "tcp+udp" ]; then
-                        ufw_allow_port "$port" tcp "$comment"
-                        ufw_allow_port "$port" udp "$comment"
-                    else
-                        ufw_allow_port "$port" "$proto" "$comment"
-                    fi
+            1|2|3|4)
+                if [ "$c" = "3" ] || [ "$c" = "4" ]; then
+                    read -r -p "Диапазон (напр. 6000:6010): " range || continue
+                    [ -n "$range" ] || continue
                 else
-                    echo "${colors[r]}Некорректный порт.${colors[x]}"
-                fi
-                ;;
-            2)
-                read -r -p "Порт (1-65535): " port
-                if validate_port "$port"; then
-                    if [ "$port" = "$ssh_port" ]; then
-                        echo "${colors[r]}ВНИМАНИЕ: это настроенный SSH-порт ($ssh_port). Запрет заблокирует доступ по SSH.${colors[x]}"
-                        confirm_dangerous "Всё равно запретить порт $port?" || { pause_menu; continue; }
+                    read -r -p "Порт (1-65535): " port || continue
+                    [ -n "$port" ] || continue
+                    if ! validate_port "$port"; then
+                        echo "${colors[r]}Некорректный порт.${colors[x]}"
+                        pause_menu
+                        continue
                     fi
-                    proto=$(ufw_select_protocol)
-                    read -r -p "Комментарий (можно пусто): " comment
-                    if [ "$proto" = "tcp+udp" ]; then
-                        ufw_deny_port "$port" tcp "$comment"
-                        ufw_deny_port "$port" udp "$comment"
-                    else
-                        ufw_deny_port "$port" "$proto" "$comment"
-                    fi
-                else
-                    echo "${colors[r]}Некорректный порт.${colors[x]}"
                 fi
-                ;;
-            3)
-                read -r -p "Диапазон (напр. 6000:6010): " range
-                proto=$(ufw_select_protocol)
+                proto=$(ufw_select_protocol) || { echo "${colors[c]}Отменено.${colors[x]}"; pause_menu; continue; }
+                if [ "$c" = "1" ] || [ "$c" = "2" ]; then
+                    read -r -p "Комментарий (можно пусто): " comment || comment=""
+                fi
+                if [ "$c" = "2" ] && [ "$port" = "$ssh_port" ]; then
+                    echo "${colors[r]}ВНИМАНИЕ: это настроенный SSH-порт ($ssh_port). Запрет заблокирует доступ по SSH.${colors[x]}"
+                    confirm_dangerous "Всё равно запретить порт $port?" || { pause_menu; continue; }
+                fi
                 if [ "$proto" = "tcp+udp" ]; then
-                    ufw_allow_port_range "$range" tcp
-                    ufw_allow_port_range "$range" udp
+                    case "$c" in
+                        1) ufw_allow_port "$port" tcp "$comment"; ufw_allow_port "$port" udp "$comment" ;;
+                        2) ufw_deny_port  "$port" tcp "$comment"; ufw_deny_port  "$port" udp "$comment" ;;
+                        3) ufw_allow_port_range "$range" tcp; ufw_allow_port_range "$range" udp ;;
+                        4) ufw_deny_port_range  "$range" tcp; ufw_deny_port_range  "$range" udp ;;
+                    esac
                 else
-                    ufw_allow_port_range "$range" "$proto"
-                fi
-                ;;
-            4)
-                read -r -p "Диапазон (напр. 6000:6010): " range
-                proto=$(ufw_select_protocol)
-                if [ "$proto" = "tcp+udp" ]; then
-                    ufw_deny_port_range "$range" tcp
-                    ufw_deny_port_range "$range" udp
-                else
-                    ufw_deny_port_range "$range" "$proto"
+                    case "$c" in
+                        1) ufw_allow_port "$port" "$proto" "$comment" ;;
+                        2) ufw_deny_port  "$port" "$proto" "$comment" ;;
+                        3) ufw_allow_port_range "$range" "$proto" ;;
+                        4) ufw_deny_port_range  "$range" "$proto" ;;
+                    esac
                 fi
                 ;;
             5) ufw_delete_rule ;;
@@ -3167,6 +3274,8 @@ ufw_ip_menu() {
     while true; do
         echo
         echo "${colors[g]}=== Правила IP / подсетей ===${colors[x]}"
+        ufw_rules_brief
+        echo
         echo "1. Разрешить IP"
         echo "2. Заблокировать IP"
         echo "3. Разрешить подсеть"
@@ -3177,11 +3286,21 @@ ufw_ip_menu() {
         echo "8. Заблокировать подсеть -> порт"
         echo "9. Удалить правило"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
-            1) read -r -p "IP: " ip; { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_allow_ip "$ip" || echo "${colors[r]}Некорректный IP.${colors[x]}" ;;
+            1)
+                read -r -p "IP: " ip || continue
+                [ -n "$ip" ] || continue
+                if validate_ipv4 "$ip" || validate_ipv6 "$ip"; then
+                    ufw_allow_ip "$ip"
+                else
+                    echo "${colors[r]}Некорректный IP.${colors[x]}"
+                fi
+                ;;
             2)
-                read -r -p "IP: " ip
+                read -r -p "IP: " ip || continue
+                [ -n "$ip" ] || continue
                 if { validate_ipv4 "$ip" || validate_ipv6 "$ip"; }; then
                     if [ -n "$ssh_client_ip" ] && [ "$ip" = "$ssh_client_ip" ]; then
                         echo "${colors[r]}ВНИМАНИЕ: это IP текущего SSH-клиента ($ssh_client_ip). Блокировка разорвёт вашу сессию.${colors[x]}"
@@ -3193,23 +3312,47 @@ ufw_ip_menu() {
                     echo "${colors[r]}Некорректный IP.${colors[x]}"
                 fi
                 ;;
-            3) read -r -p "Подсеть (CIDR): " sn; validate_cidr "$sn" && ufw_allow_subnet "$sn" || echo "${colors[r]}Некорректная подсеть.${colors[x]}" ;;
-            4) read -r -p "Подсеть (CIDR): " sn; validate_cidr "$sn" && ufw_deny_subnet "$sn" || echo "${colors[r]}Некорректная подсеть.${colors[x]}" ;;
-            5)
-                read -r -p "IP: " ip; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
-                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && ufw_ip_to_port allow "$ip" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+            3|4)
+                read -r -p "Подсеть (CIDR): " sn || continue
+                [ -n "$sn" ] || continue
+                if validate_cidr "$sn"; then
+                    if [ "$c" = "3" ]; then ufw_allow_subnet "$sn"; else ufw_deny_subnet "$sn"; fi
+                else
+                    echo "${colors[r]}Некорректная подсеть.${colors[x]}"
+                fi
                 ;;
-            6)
-                read -r -p "IP: " ip; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
-                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && ufw_ip_to_port deny "$ip" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
-                ;;
-            7)
-                read -r -p "Подсеть (CIDR): " sn; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
-                validate_cidr "$sn" && validate_port "$port" && ufw_subnet_to_port allow "$sn" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
-                ;;
-            8)
-                read -r -p "Подсеть (CIDR): " sn; read -r -p "Порт: " port; proto=$(ufw_select_protocol)
-                validate_cidr "$sn" && validate_port "$port" && ufw_subnet_to_port deny "$sn" "$port" "$proto" || echo "${colors[r]}Некорректные данные.${colors[x]}"
+            5|6|7|8)
+                if [ "$c" = "5" ] || [ "$c" = "6" ]; then
+                    read -r -p "IP: " ip || continue
+                    [ -n "$ip" ] || continue
+                    if ! { validate_ipv4 "$ip" || validate_ipv6 "$ip"; }; then
+                        echo "${colors[r]}Некорректный IP.${colors[x]}"
+                        pause_menu
+                        continue
+                    fi
+                else
+                    read -r -p "Подсеть (CIDR): " sn || continue
+                    [ -n "$sn" ] || continue
+                    if ! validate_cidr "$sn"; then
+                        echo "${colors[r]}Некорректная подсеть.${colors[x]}"
+                        pause_menu
+                        continue
+                    fi
+                fi
+                read -r -p "Порт: " port || continue
+                [ -n "$port" ] || continue
+                if ! validate_port "$port"; then
+                    echo "${colors[r]}Некорректный порт.${colors[x]}"
+                    pause_menu
+                    continue
+                fi
+                proto=$(ufw_select_protocol) || { echo "${colors[c]}Отменено.${colors[x]}"; pause_menu; continue; }
+                case "$c" in
+                    5) ufw_ip_to_port allow "$ip" "$port" "$proto" ;;
+                    6) ufw_ip_to_port deny "$ip" "$port" "$proto" ;;
+                    7) ufw_subnet_to_port allow "$sn" "$port" "$proto" ;;
+                    8) ufw_subnet_to_port deny "$sn" "$port" "$proto" ;;
+                esac
                 ;;
             9) ufw_delete_rule ;;
             0) return ;;
@@ -3239,7 +3382,8 @@ ufw_interface_menu() {
         echo "3. Allow OUT on interface"
         echo "4. Deny OUT on interface"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) network_select_interface && ufw_interface_rule allow in "$NET_SELECTED_IFACE" ;;
             2) network_select_interface && ufw_interface_rule deny in "$NET_SELECTED_IFACE" ;;
@@ -3264,36 +3408,53 @@ ufw_outgoing_menu() {
         echo "4. Запретить соединения к IP"
         echo "5. IP + destination port"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
-            1)
-                read -r -p "Порт: " port
-                proto=$(ufw_select_protocol)
-                validate_port "$port" && ufw_run "Разрешён исходящий порт $port/$proto" "Ошибка" ufw allow out "${port}/${proto}"
+            1|2)
+                read -r -p "Порт: " port || continue
+                [ -n "$port" ] || continue
+                proto=$(ufw_select_protocol) || { echo "${colors[c]}Отменено.${colors[x]}"; pause_menu; continue; }
+                if ! validate_port "$port"; then
+                    echo "${colors[r]}Некорректный порт.${colors[x]}"
+                    pause_menu
+                    continue
+                fi
+                if [ "$c" = "2" ]; then
+                    echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов (обновления, DNS и т.д.).${colors[x]}"
+                    confirm "Продолжить?" "n" || { pause_menu; continue; }
+                    ufw_run "Запрещён исходящий порт $port/$proto" "Ошибка" ufw deny out "${port}/${proto}"
+                else
+                    ufw_run "Разрешён исходящий порт $port/$proto" "Ошибка" ufw allow out "${port}/${proto}"
+                fi
                 ;;
-            2)
-                read -r -p "Порт: " port
-                proto=$(ufw_select_protocol)
-                echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов (обновления, DNS и т.д.).${colors[x]}"
-                confirm "Продолжить?" "n" || { pause_menu; continue; }
-                validate_port "$port" && ufw_run "Запрещён исходящий порт $port/$proto" "Ошибка" ufw deny out "${port}/${proto}"
-                ;;
-            3)
-                read -r -p "IP назначения: " ip
-                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_run "Разрешены исходящие к $ip" "Ошибка" ufw allow out to "$ip"
-                ;;
-            4)
-                read -r -p "IP назначения: " ip
-                echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов.${colors[x]}"
-                confirm "Продолжить?" "n" || { pause_menu; continue; }
-                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && ufw_run "Запрещены исходящие к $ip" "Ошибка" ufw deny out to "$ip"
+            3|4)
+                read -r -p "IP назначения: " ip || continue
+                [ -n "$ip" ] || continue
+                if ! { validate_ipv4 "$ip" || validate_ipv6 "$ip"; }; then
+                    echo "${colors[r]}Некорректный IP.${colors[x]}"
+                    pause_menu
+                    continue
+                fi
+                if [ "$c" = "4" ]; then
+                    echo "${colors[y]}Запрет исходящего трафика может нарушить работу сервисов.${colors[x]}"
+                    confirm "Продолжить?" "n" || { pause_menu; continue; }
+                    ufw_run "Запрещены исходящие к $ip" "Ошибка" ufw deny out to "$ip"
+                else
+                    ufw_run "Разрешены исходящие к $ip" "Ошибка" ufw allow out to "$ip"
+                fi
                 ;;
             5)
-                read -r -p "IP назначения: " ip
-                read -r -p "Порт назначения: " port
-                proto=$(ufw_select_protocol)
-                { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port" && \
+                read -r -p "IP назначения: " ip || continue
+                [ -n "$ip" ] || continue
+                read -r -p "Порт назначения: " port || continue
+                [ -n "$port" ] || continue
+                proto=$(ufw_select_protocol) || { echo "${colors[c]}Отменено.${colors[x]}"; pause_menu; continue; }
+                if { validate_ipv4 "$ip" || validate_ipv6 "$ip"; } && validate_port "$port"; then
                     ufw_run "Разрешено: to $ip port $port/$proto" "Ошибка" ufw allow out to "$ip" port "$port" proto "$proto"
+                else
+                    echo "${colors[r]}Некорректные данные.${colors[x]}"
+                fi
                 ;;
             0) return ;;
             *) echo "${colors[r]}Неверный выбор.${colors[x]}" ;;
@@ -3339,7 +3500,8 @@ ufw_routed_menu() {
         echo "3. Deny route"
         echo "4. Правило interface -> interface"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw status verbose | grep -i routed ;;
             2) ufw_route_rule allow ;;
@@ -3372,11 +3534,13 @@ ufw_ssh_menu() {
         echo "4. Ограничить SSH через ufw limit"
         echo "5. Показать SSH-правила UFW"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_protect_ssh ;;
             2)
-                read -r -p "IP-адрес: " ip
+                read -r -p "IP-адрес: " ip || continue
+                [ -n "$ip" ] || continue
                 if validate_ipv4 "$ip" || validate_ipv6 "$ip"; then
                     ufw_ip_to_port allow "$ip" "$ssh_port" tcp
                 else
@@ -3384,7 +3548,8 @@ ufw_ssh_menu() {
                 fi
                 ;;
             3)
-                read -r -p "Подсеть (CIDR): " sn
+                read -r -p "Подсеть (CIDR): " sn || continue
+                [ -n "$sn" ] || continue
                 if validate_cidr "$sn"; then
                     ufw_subnet_to_port allow "$sn" "$ssh_port" tcp
                 else
@@ -3407,19 +3572,22 @@ ufw_ssh_menu() {
 ufw_app_list() { ufw app list; }
 ufw_app_info() {
     local app
-    read -r -p "Название профиля: " app
+    read -r -p "Название профиля: " app || return
+    [ -n "$app" ] || return
     ufw app info "$app"
 }
 ufw_app_allow() {
     local app
     ufw app list
-    read -r -p "Название профиля для разрешения: " app
+    read -r -p "Название профиля для разрешения: " app || return
+    [ -n "$app" ] || return
     ufw_run "Профиль $app разрешён." "Ошибка." ufw allow "$app"
 }
 ufw_app_delete() {
     local app
     ufw status numbered
-    read -r -p "Название профиля для удаления правила: " app
+    read -r -p "Название профиля для удаления правила: " app || return
+    [ -n "$app" ] || return
     ufw_run "Правило профиля $app удалено." "Ошибка." ufw delete allow "$app"
 }
 ufw_app_menu() {
@@ -3432,7 +3600,8 @@ ufw_app_menu() {
         echo "3. Разрешить профиль"
         echo "4. Удалить правило профиля"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_app_list ;;
             2) ufw_app_info ;;
@@ -3451,7 +3620,8 @@ ufw_set_logging() {
     local lvl
     echo "Текущий уровень: $(ufw_show_logging)"
     echo "off low medium high full"
-    read -r -p "Новый уровень логирования: " lvl
+    read -r -p "Новый уровень логирования: " lvl || return
+    [ -n "$lvl" ] || return
     case "$lvl" in
         off|low) ufw logging "$lvl" ;;
         medium|high|full)
@@ -3471,7 +3641,8 @@ ufw_logging_menu() {
         echo "1. Изменить уровень логирования"
         echo "2. Показать последние записи UFW"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_set_logging ;;
             2)
@@ -3528,28 +3699,32 @@ ufw_rule_builder() {
     local action direction proto src dst sport dport iface comment a d p s ds cmd pattern_check
 
     echo "Действие: 1) ALLOW 2) DENY 3) REJECT 4) LIMIT"
-    read -r -p "Выбор: " a
+    read -r -p "Выбор: " a || return 0
+    [ -z "$a" ] && return 0
     case "$a" in
         1) action="allow" ;; 2) action="deny" ;; 3) action="reject" ;; 4) action="limit" ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
     esac
 
     echo "Направление: 1) IN 2) OUT 3) ROUTE"
-    read -r -p "Выбор: " d
+    read -r -p "Выбор: " d || return 0
+    [ -z "$d" ] && return 0
     case "$d" in
         1) direction="in" ;; 2) direction="out" ;; 3) direction="route" ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
     esac
 
     echo "Протокол: 1) TCP 2) UDP 3) ANY"
-    read -r -p "Выбор: " p
+    read -r -p "Выбор: " p || return 0
+    [ -z "$p" ] && return 0
     case "$p" in
         1) proto="tcp" ;; 2) proto="udp" ;; 3) proto="any" ;;
         *) echo "${colors[r]}Неверный выбор.${colors[x]}"; return ;;
     esac
 
     echo "Source: 1) ANY 2) IP 3) CIDR"
-    read -r -p "Выбор: " s
+    read -r -p "Выбор: " s || return 0
+    [ -z "$s" ] && return 0
     case "$s" in
         1) src="any" ;;
         2) read -r -p "Source IP: " src; { validate_ipv4 "$src" || validate_ipv6 "$src"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
@@ -3558,7 +3733,8 @@ ufw_rule_builder() {
     esac
 
     echo "Destination: 1) ANY 2) IP 3) CIDR"
-    read -r -p "Выбор: " ds
+    read -r -p "Выбор: " ds || return 0
+    [ -z "$ds" ] && return 0
     case "$ds" in
         1) dst="any" ;;
         2) read -r -p "Destination IP: " dst; { validate_ipv4 "$dst" || validate_ipv6 "$dst"; } || { echo "${colors[r]}Некорректный IP.${colors[x]}"; return; } ;;
@@ -3654,7 +3830,8 @@ ufw_backup_menu() {
         echo "2. Показать существующие backup"
         echo "3. Восстановить backup"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_backup ;;
             2) [ -d "$UFW_BACKUP_DIR" ] && ls -1 "$UFW_BACKUP_DIR" || echo "${colors[c]}Нет резервных копий.${colors[x]}" ;;
@@ -3753,7 +3930,7 @@ ufw_menu() {
         fi
     fi
     while true; do
-        clear
+        menu_break
         ufw_show_summary
         echo
         echo "1.  Управление UFW"
@@ -3770,7 +3947,8 @@ ufw_menu() {
         echo "12. Расширенный конструктор правила"
         echo "13. Резервная копия / восстановление"
         echo "0.  Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_service_menu ;;
             2) ufw_show_verbose_status; pause_menu ;;
@@ -4183,7 +4361,7 @@ FAIL2BAN_SSHD_OVERRIDE
     fi
 
     while true; do
-        clear
+        menu_break
         local fail2ban_version
         fail2ban_version="$(fail2ban-client version)"
         echo "${colors[y]}=== Управление Fail2Ban ===${colors[x]}"
@@ -5223,7 +5401,7 @@ motd_items_menu() {
     local c
     while true; do
         motd_load_config
-        clear
+        menu_break
         echo "${colors[g]}=== Отображаемые пункты MOTD ===${colors[x]}"
         echo
         motd_item_line 1 SHOW_HOSTNAME "Hostname"
@@ -5250,7 +5428,8 @@ motd_items_menu() {
         echo "16. Восстановить рекомендуемые настройки"
         echo
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) motd_toggle_item SHOW_HOSTNAME ;;
             2) motd_toggle_item SHOW_OS ;;
@@ -5278,7 +5457,7 @@ motd_items_menu() {
 motd_other_scripts_menu() {
     local files=() f name state choice i
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== /etc/update-motd.d ===${colors[x]}"
         echo
         files=()
@@ -5301,7 +5480,8 @@ motd_other_scripts_menu() {
         echo
         echo "Введите номер для переключения."
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " choice
+        read -r -p "${colors[y]}Выбор:${colors[x]} " choice || return 0
+        [ -z "$choice" ] && return 0
         if [ "$choice" = "0" ]; then return; fi
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#files[@]}" ]; then
             f="${files[$((choice - 1))]}"
@@ -5325,7 +5505,7 @@ motd_menu() {
     local c status status_color
     while true; do
         motd_load_config
-        clear
+        menu_break
         status=$(motd_status)
         case "$status" in
             ENABLED) status_color="${colors[g]}" ;;
@@ -5347,7 +5527,8 @@ motd_menu() {
         echo "8. Удалить MOTD"
         echo "9. Управление другими MOTD-скриптами"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) motd_install; pause_menu ;;
             2) motd_enable; pause_menu ;;
@@ -5435,7 +5616,7 @@ detect_system
 refresh_ssh_state
 
 while true; do
-    clear
+    menu_break
     echo "${colors[g]}=== Настройка Debian/Ubuntu ===${colors[x]}"
     echo "${colors[c]}Система: $SYSTEM_NAME${colors[x]}"
     [ "$SYSTEM_SUPPORTED" -eq 1 ] || echo "${colors[y]}Эта версия ОС не входит в целевой список скрипта.${colors[x]}"
@@ -5458,7 +5639,8 @@ while true; do
     echo "${colors[c]}13.${colors[x]} ${colors[g]}Перезагрузить систему${colors[x]}"
     echo "${colors[c]}0.${colors[x]}  Выход"
     echo
-    read -r -p "${colors[y]}Введите номер:${colors[x]} " choice
+    read -r -p "${colors[y]}Введите номер:${colors[x]} " choice || exit 0
+    [ -z "$choice" ] && continue
     case $choice in
         1)  software_menu ;;
         2)  network_menu ;;

@@ -93,12 +93,13 @@ $optional_packages"
 software_menu() {
     local c
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== Установка ПО ===${colors[x]}"
         echo
         echo "1. Установить рекомендуемый набор (возможно изменить список вручную)"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) setup_software; pause_menu ;;
             0) return ;;

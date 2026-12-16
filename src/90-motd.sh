@@ -485,7 +485,7 @@ motd_items_menu() {
     local c
     while true; do
         motd_load_config
-        clear
+        menu_break
         echo "${colors[g]}=== Отображаемые пункты MOTD ===${colors[x]}"
         echo
         motd_item_line 1 SHOW_HOSTNAME "Hostname"
@@ -512,7 +512,8 @@ motd_items_menu() {
         echo "16. Восстановить рекомендуемые настройки"
         echo
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) motd_toggle_item SHOW_HOSTNAME ;;
             2) motd_toggle_item SHOW_OS ;;
@@ -540,7 +541,7 @@ motd_items_menu() {
 motd_other_scripts_menu() {
     local files=() f name state choice i
     while true; do
-        clear
+        menu_break
         echo "${colors[g]}=== /etc/update-motd.d ===${colors[x]}"
         echo
         files=()
@@ -563,7 +564,8 @@ motd_other_scripts_menu() {
         echo
         echo "Введите номер для переключения."
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " choice
+        read -r -p "${colors[y]}Выбор:${colors[x]} " choice || return 0
+        [ -z "$choice" ] && return 0
         if [ "$choice" = "0" ]; then return; fi
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#files[@]}" ]; then
             f="${files[$((choice - 1))]}"
@@ -587,7 +589,7 @@ motd_menu() {
     local c status status_color
     while true; do
         motd_load_config
-        clear
+        menu_break
         status=$(motd_status)
         case "$status" in
             ENABLED) status_color="${colors[g]}" ;;
@@ -609,7 +611,8 @@ motd_menu() {
         echo "8. Удалить MOTD"
         echo "9. Управление другими MOTD-скриптами"
         echo "0. Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) motd_install; pause_menu ;;
             2) motd_enable; pause_menu ;;

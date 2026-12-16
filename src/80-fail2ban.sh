@@ -183,7 +183,7 @@ FAIL2BAN_SSHD_OVERRIDE
     fi
 
     while true; do
-        clear
+        menu_break
         local fail2ban_version
         fail2ban_version="$(fail2ban-client version)"
         echo "${colors[y]}=== Управление Fail2Ban ===${colors[x]}"

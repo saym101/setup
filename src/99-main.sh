@@ -8,7 +8,7 @@ detect_system
 refresh_ssh_state
 
 while true; do
-    clear
+    menu_break
     echo "${colors[g]}=== Настройка Debian/Ubuntu ===${colors[x]}"
     echo "${colors[c]}Система: $SYSTEM_NAME${colors[x]}"
     [ "$SYSTEM_SUPPORTED" -eq 1 ] || echo "${colors[y]}Эта версия ОС не входит в целевой список скрипта.${colors[x]}"
@@ -31,7 +31,8 @@ while true; do
     echo "${colors[c]}13.${colors[x]} ${colors[g]}Перезагрузить систему${colors[x]}"
     echo "${colors[c]}0.${colors[x]}  Выход"
     echo
-    read -r -p "${colors[y]}Введите номер:${colors[x]} " choice
+    read -r -p "${colors[y]}Введите номер:${colors[x]} " choice || exit 0
+    [ -z "$choice" ] && continue
     case $choice in
         1)  software_menu ;;
         2)  network_menu ;;

@@ -71,7 +71,12 @@ network_select_interface() {
         return 0
     fi
     local choice
-    read -r -p "Выберите интерфейс (номер): " choice
+    read -r -p "Выберите интерфейс (номер): " choice || { NET_SELECTED_IFACE=""; return 1; }
+    if [ -z "$choice" ]; then
+        echo "${colors[c]}Отменено.${colors[x]}"
+        NET_SELECTED_IFACE=""
+        return 1
+    fi
     if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#NET_IFACES[@]}" ]; then
         NET_SELECTED_IFACE="${NET_IFACES[$((choice - 1))]}"
         return 0

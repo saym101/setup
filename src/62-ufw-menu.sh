@@ -85,7 +85,7 @@ ufw_menu() {
         fi
     fi
     while true; do
-        clear
+        menu_break
         ufw_show_summary
         echo
         echo "1.  Управление UFW"
@@ -102,7 +102,8 @@ ufw_menu() {
         echo "12. Расширенный конструктор правила"
         echo "13. Резервная копия / восстановление"
         echo "0.  Назад"
-        read -r -p "${colors[y]}Выбор:${colors[x]} " c
+        read -r -p "${colors[y]}Выбор:${colors[x]} " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_service_menu ;;
             2) ufw_show_verbose_status; pause_menu ;;

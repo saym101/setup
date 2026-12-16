@@ -29,11 +29,12 @@ ufw_select_protocol() {
     echo "3. TCP + UDP" >&2
     local p
     while true; do
-        read -r -p "Протокол: " p
+        read -r -p "Протокол: " p || return 1
+        [ -n "$p" ] || return 1
         case "$p" in
-            1) echo "tcp"; return ;;
-            2) echo "udp"; return ;;
-            3) echo "tcp+udp"; return ;;
+            1) echo "tcp"; return 0 ;;
+            2) echo "udp"; return 0 ;;
+            3) echo "tcp+udp"; return 0 ;;
             *) echo "${colors[r]}Неверный выбор. Введите 1, 2 или 3.${colors[x]}" >&2 ;;
         esac
     done
@@ -123,7 +124,8 @@ ufw_service_menu() {
         echo "5. Удалить UFW"
         echo "6. Подробный статус"
         echo "0. Назад"
-        read -r -p "Выбор: " c
+        read -r -p "Выбор: " c || return 0
+        [ -z "$c" ] && return 0
         case "$c" in
             1) ufw_enable ;;
             2) ufw_disable ;;

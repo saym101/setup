@@ -398,6 +398,7 @@ setup_ssh_keys() {
         echo "5. Настроить свою пару ключей (вставить публичный ключ)"
         echo "0. Назад"
         read -r -p "Выбор: " choice || return 0
+        [ -z "$choice" ] && return 0
         case "$choice" in
             1) ssh_create_key_pair; pause_menu ;;
             2) ssh_enable_key_only; pause_menu ;;
