@@ -1,6 +1,6 @@
 #!/bin/bash
 # wget https://raw.githubusercontent.com/saym101/setup/main/setup.sh
-clear
+[ -t 1 ] && clear
 shopt -s extglob
 
 # =========================================================
@@ -12,18 +12,29 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# apt не должен ждать ввода и перезапускать службы через needrestart:
+# на Ubuntu 24.04 needrestart иначе останавливает установку вопросом.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export APT_LISTCHANGES_FRONTEND=none
+
 # =========================================================
 # 01. ЦВЕТА И ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
 # =========================================================
-declare -A colors=(
-    [r]=$(tput setaf 1)
-    [g]=$(tput setaf 2)
-    [y]=$(tput setaf 3)
-    [c]=$(tput setaf 6)
-    [p]=$(tput setaf 5)
-    [x]=$(tput sgr0)
-    [b]=$(tput bold)
-)
+if [ -t 1 ] && [ -n "${TERM:-}" ] && command -v tput >/dev/null 2>&1; then
+    declare -A colors=(
+        [r]=$(tput setaf 1)
+        [g]=$(tput setaf 2)
+        [y]=$(tput setaf 3)
+        [c]=$(tput setaf 6)
+        [p]=$(tput setaf 5)
+        [x]=$(tput sgr0)
+        [b]=$(tput bold)
+    )
+else
+    # Вывод перенаправлен в файл/лог или TERM не задан: без escape-кодов.
+    declare -A colors=([r]= [g]= [y]= [c]= [p]= [x]= [b]=)
+fi
 
 currhostname=$(cat /etc/hostname 2>/dev/null || hostname)
 authorizedfile="/root/.ssh/authorized_keys"

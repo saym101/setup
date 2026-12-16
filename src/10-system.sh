@@ -1,6 +1,6 @@
 
 # =========================================================
-# 03. ОПРЕДЕЛЕНИЕ СОСТОЯНИЯ SSH
+# 03. ОПРЕДЕЛЕНИЕ СИСТЕМЫ И СОСТОЯНИЕ SSH
 # =========================================================
 detect_system() {
     local ID="" VERSION_ID="" PRETTY_NAME=""
@@ -10,15 +10,30 @@ detect_system() {
     SYSTEM_NAME="${PRETTY_NAME:-не определена}"
     SYSTEM_SUPPORTED=0
     case "$ID:$VERSION_ID" in
-        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
+        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
             SYSTEM_SUPPORTED=1 ;;
     esac
 }
 
 
+# На Ubuntu 22.10+ порт слушает ssh.socket, а Port в sshd_config на него
+# не влияет: systemd создаёт слушатель по ListenStream из юнита. Поэтому
+# фактический порт берём из сокета, если он активен.
+ssh_socket_listen_port() {
+    local listen
+    command_exists systemctl || return 1
+    systemctl is-active --quiet ssh.socket 2>/dev/null || return 1
+    listen=$(systemctl show ssh.socket -p Listen --value 2>/dev/null)
+    [ -n "$listen" ] || return 1
+    printf '%s\n' "$listen" | grep -oE ':[0-9]{1,5} \(Stream\)' | head -n1 | tr -dc '0-9'
+}
+
 get_ssh_configured_port() {
     local port
-    port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+    port=$(ssh_socket_listen_port 2>/dev/null)
+    if [ -z "$port" ]; then
+        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+    fi
     if [ -z "$port" ]; then
         port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$sshconfigfile" 2>/dev/null | awk '{print $2}' | tail -n1)
     fi

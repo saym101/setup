@@ -1,6 +1,6 @@
 #!/bin/bash
 # wget https://raw.githubusercontent.com/saym101/setup/main/setup.sh
-clear
+[ -t 1 ] && clear
 shopt -s extglob
 
 # =========================================================
@@ -12,18 +12,29 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# apt не должен ждать ввода и перезапускать службы через needrestart:
+# на Ubuntu 24.04 needrestart иначе останавливает установку вопросом.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export APT_LISTCHANGES_FRONTEND=none
+
 # =========================================================
 # 01. ЦВЕТА И ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
 # =========================================================
-declare -A colors=(
-    [r]=$(tput setaf 1)
-    [g]=$(tput setaf 2)
-    [y]=$(tput setaf 3)
-    [c]=$(tput setaf 6)
-    [p]=$(tput setaf 5)
-    [x]=$(tput sgr0)
-    [b]=$(tput bold)
-)
+if [ -t 1 ] && [ -n "${TERM:-}" ] && command -v tput >/dev/null 2>&1; then
+    declare -A colors=(
+        [r]=$(tput setaf 1)
+        [g]=$(tput setaf 2)
+        [y]=$(tput setaf 3)
+        [c]=$(tput setaf 6)
+        [p]=$(tput setaf 5)
+        [x]=$(tput sgr0)
+        [b]=$(tput bold)
+    )
+else
+    # Вывод перенаправлен в файл/лог или TERM не задан: без escape-кодов.
+    declare -A colors=([r]= [g]= [y]= [c]= [p]= [x]= [b]=)
+fi
 
 currhostname=$(cat /etc/hostname 2>/dev/null || hostname)
 authorizedfile="/root/.ssh/authorized_keys"
@@ -256,7 +267,7 @@ restore_file() {
 }
 
 # =========================================================
-# 03. ОПРЕДЕЛЕНИЕ СОСТОЯНИЯ SSH
+# 03. ОПРЕДЕЛЕНИЕ СИСТЕМЫ И СОСТОЯНИЕ SSH
 # =========================================================
 detect_system() {
     local ID="" VERSION_ID="" PRETTY_NAME=""
@@ -266,15 +277,30 @@ detect_system() {
     SYSTEM_NAME="${PRETTY_NAME:-не определена}"
     SYSTEM_SUPPORTED=0
     case "$ID:$VERSION_ID" in
-        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
+        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
             SYSTEM_SUPPORTED=1 ;;
     esac
 }
 
 
+# На Ubuntu 22.10+ порт слушает ssh.socket, а Port в sshd_config на него
+# не влияет: systemd создаёт слушатель по ListenStream из юнита. Поэтому
+# фактический порт берём из сокета, если он активен.
+ssh_socket_listen_port() {
+    local listen
+    command_exists systemctl || return 1
+    systemctl is-active --quiet ssh.socket 2>/dev/null || return 1
+    listen=$(systemctl show ssh.socket -p Listen --value 2>/dev/null)
+    [ -n "$listen" ] || return 1
+    printf '%s\n' "$listen" | grep -oE ':[0-9]{1,5} \(Stream\)' | head -n1 | tr -dc '0-9'
+}
+
 get_ssh_configured_port() {
     local port
-    port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+    port=$(ssh_socket_listen_port 2>/dev/null)
+    if [ -z "$port" ]; then
+        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+    fi
     if [ -z "$port" ]; then
         port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$sshconfigfile" 2>/dev/null | awk '{print $2}' | tail -n1)
     fi
@@ -714,8 +740,10 @@ ssh_auth_policy_matches() {
     awk -v mode="$1" '
         {value[$1]=$2}
         END {
+            kbd_off=(value["kbdinteractiveauthentication"] == "no" ||
+                     value["challengeresponseauthentication"] == "no")
             common=(value["pubkeyauthentication"] == "yes" &&
-                    value["kbdinteractiveauthentication"] == "no" &&
+                    kbd_off &&
                     value["permitemptypasswords"] == "no")
             key=(value["passwordauthentication"] == "no" &&
                  (value["permitrootlogin"] == "prohibit-password" ||
@@ -754,9 +782,29 @@ ssh_validate_key_policy() {
 # Для смены аутентификации достаточно reload: порт и ssh.socket не меняются.
 ssh_reload_auth_config() {
     if systemctl is-active --quiet ssh.service; then
-        systemctl reload ssh.service
+        systemctl reload ssh.service 2>/dev/null || systemctl restart ssh.service
+    elif systemctl is-active --quiet ssh.socket; then
+        # Socket-активация: ssh.service запускается на каждое подключение и
+        # читает конфиг заново. Запускать демон рядом с сокетом нельзя —
+        # он попытается занять тот же порт.
+        return 0
     else
         systemctl start ssh.service
+    fi
+}
+
+# OpenSSH < 8.7 (Ubuntu 20.04, Debian 11) не знает директиву
+# KbdInteractiveAuthentication — там она называется ChallengeResponseAuthentication.
+ssh_kbd_auth_directive() {
+    local major minor
+    read -r major minor <<< "$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9]\+\)\.\([0-9]\+\).*/\1 \2/p')"
+    if [ -z "${major:-}" ]; then
+        # Версию определить не удалось — считаем OpenSSH современным.
+        echo KbdInteractiveAuthentication
+    elif [ "$major" -gt 8 ] || { [ "$major" -eq 8 ] && [ "${minor:-0}" -ge 7 ]; }; then
+        echo KbdInteractiveAuthentication
+    else
+        echo ChallengeResponseAuthentication
     fi
 }
 
@@ -791,7 +839,7 @@ ssh_apply_auth_policy() {
     fi
     tmp=$(mktemp) || return 1
     if ! {
-        printf 'PubkeyAuthentication yes\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\n'
+        printf 'PubkeyAuthentication yes\n%s no\nPermitEmptyPasswords no\n' "$(ssh_kbd_auth_directive)"
         if [ "$mode" = "key" ]; then
             printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\nAuthenticationMethods publickey\n'
         else
@@ -1097,19 +1145,33 @@ setup_ssh_keys() {
 ssh_apply_listener() {
     local socket_active="$1"
     if [ "$socket_active" -eq 1 ]; then
-        systemctl daemon-reload &&
-            systemctl stop ssh.service &&
-            systemctl restart ssh.socket &&
-            systemctl start ssh.service
+        systemctl daemon-reload || return 1
+        # Остановка главного sshd не завершает текущие сессии (KillMode=process),
+        # но освобождает порт, чтобы его занял сокет с новым ListenStream.
+        systemctl stop ssh.service 2>/dev/null
+        systemctl restart ssh.socket
     else
         systemctl reload ssh.service 2>/dev/null || systemctl restart ssh.service
     fi
 }
 
+# В режиме ssh.socket слушатель принадлежит systemd, а не процессу sshd,
+# поэтому проверять имя процесса бессмысленно — проверяем только порт.
 ssh_wait_for_port() {
-    local port="$1" attempt
+    local port="$1" socket_active="${2:-0}" attempt
     for ((attempt = 0; attempt < 5; attempt++)); do
-        if ss -H -lntp 2>/dev/null | awk -v port="$port" '
+        if [ "$socket_active" -eq 1 ]; then
+            if ss -H -lnt 2>/dev/null | awk -v port="$port" '
+                {
+                    addr = $4
+                    sub(/^.*:/, "", addr)
+                    if (addr == port) found = 1
+                }
+                END {exit !found}
+            '; then
+                return 0
+            fi
+        elif ss -H -lntp 2>/dev/null | awk -v port="$port" '
             {
                 addr = $4
                 sub(/^.*:/, "", addr)
@@ -1174,7 +1236,9 @@ change_ssh_port() {
 
     local errfile
     errfile=$(mktemp)
-    if ! sshd -t 2>"$errfile"; then
+    if sshd -t 2>"$errfile"; then
+        :
+    else
         echo "${colors[r]}Ошибка в конфигурации sshd:${colors[x]}"
         cat "$errfile"
         rm -f "$errfile"
@@ -1191,6 +1255,22 @@ change_ssh_port() {
         return 1
     fi
 
+    # При socket-активации Port в sshd_config игнорируется: порт задаёт
+    # ListenStream в юните ssh.socket. Пишем drop-in поверх vendor-юнита.
+    local socket_dropin="" socket_backup=""
+    if [ "$socket_active" -eq 1 ]; then
+        socket_dropin="/etc/systemd/system/ssh.socket.d/10-setup-sh-port.conf"
+        mkdir -p "$(dirname "$socket_dropin")" || { restore_file "$sshconfigfile" "$backup"; rm -f "$errfile"; return 1; }
+        [ -f "$socket_dropin" ] && socket_backup=$(backup_file "$socket_dropin")
+        {
+            echo "[Socket]"
+            echo "ListenStream="
+            echo "ListenStream=$new_port"
+        } > "$socket_dropin" || { restore_file "$sshconfigfile" "$backup"; rm -f "$errfile"; return 1; }
+        chmod 644 "$socket_dropin"
+        echo "${colors[c]}ssh.socket: ListenStream=$new_port ($socket_dropin)${colors[x]}"
+    fi
+
     if ufw_is_installed 2>/dev/null && ufw_is_active 2>/dev/null; then
         if ! ufw status | grep -qE "^${new_port}/tcp"; then
             echo "${colors[y]}UFW активен, но порт $new_port ещё не разрешён.${colors[x]}"
@@ -1203,8 +1283,8 @@ change_ssh_port() {
     fi
 
     if ssh_apply_listener "$socket_active" &&
-        systemctl is-active --quiet ssh.service &&
-        ssh_wait_for_port "$new_port"; then
+        { if [ "$socket_active" -eq 1 ]; then systemctl is-active --quiet ssh.socket; else systemctl is-active --quiet ssh.service; fi; } &&
+        ssh_wait_for_port "$new_port" "$socket_active"; then
         ssh_port="$new_port"
         rm -f "$errfile"
         echo "${colors[g]}SSH слушает TCP/$ssh_port.${colors[x]}"
@@ -1213,9 +1293,16 @@ change_ssh_port() {
     fi
 
     echo "${colors[r]}Новый SSH-порт не применён. Восстанавливаем конфигурацию из $backup.${colors[x]}"
+    if [ -n "$socket_dropin" ]; then
+        if [ -n "$socket_backup" ]; then
+            restore_file "$socket_dropin" "$socket_backup"
+        else
+            rm -f "$socket_dropin"
+        fi
+    fi
     if restore_file "$sshconfigfile" "$backup" &&
         ssh_apply_listener "$socket_active" &&
-        ssh_wait_for_port "$old_port"; then
+        ssh_wait_for_port "$old_port" "$socket_active"; then
         ssh_port="$old_port"
         echo "${colors[y]}Конфигурация восстановлена, SSH слушает TCP/$old_port.${colors[x]}"
     else
