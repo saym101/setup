@@ -87,7 +87,7 @@ Generates `/etc/update-motd.d/20-server-info`, an ASCII-bordered "server info" p
 This script seamlessly integrates with my custom LAMP/LEMP installer:
 * **Project Link:** [saym101/-LAMP-Apache-Angie-PHP-](https://github.com/saym101/-LAMP-Apache-Angie-PHP-)
 * **Stack:** Supports Apache, Angie (Nginx fork), and PHP.
-* **Verified on test servers:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, Apache → Angie → Apache switch), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, opening ports 80/443 in UFW), Ubuntu 26.10 (Apache + PHP 8.5; Angie has no 26.10 repository yet, so lamp.sh keeps Apache, but it adds broken `angie.list` and ondrej sources that make `apt update` fail until removed from `/etc/apt/sources.list.d`). On Ubuntu 26.10 MariaDB 11.8 no longer ships the `mysql` symlink, so `setup.sh` exports a `mysql` → `mariadb` wrapper function to the external `lamp.sh`; without it MariaDB password setup failed.
+* **Verified on test servers:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, Apache → Angie → Apache switch), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, opening ports 80/443 in UFW), Ubuntu 26.10 (Angie + PHP 8.5 + MariaDB). Ubuntu 26.10 has no official Angie repository (`stonking`) yet, so `lamp.sh` 4.1.8 uses the official Angie package for Ubuntu 24.04 (`noble`) and skips the unsupported `ondrej/php` PPA so `apt update` is not broken. On Ubuntu 26.10 MariaDB 11.8 no longer ships the `mysql` symlink: `lamp.sh` 4.1.8 selects the `mariadb` client itself, and `setup.sh` also exports a `mysql` → `mariadb` wrapper for compatibility with older `lamp.sh` versions.
 
 ---
 

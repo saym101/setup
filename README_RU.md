@@ -87,7 +87,7 @@
 Скрипт бесшовно интегрируется с моим собственным установщиком LAMP/LEMP:
 * **Проект:** [saym101/-LAMP-Apache-Angie-PHP-](https://github.com/saym101/-LAMP-Apache-Angie-PHP-)
 * **Стек:** поддерживает Apache, Angie (форк Nginx) и PHP.
-* **Проверено на тестовых серверах:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, переключение Apache → Angie → Apache), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, открытие портов 80/443 в UFW), Ubuntu 26.10 (Apache + PHP 8.5; Angie для 26.10 в репозитории ещё нет — lamp.sh оставляет Apache, но добавляет нерабочие `angie.list` и ondrej-источник, из-за которых падает `apt update`; до исправления lamp.sh эти файлы нужно удалить из `/etc/apt/sources.list.d`). На Ubuntu 26.10 MariaDB 11.8 не ставит симлинк `mysql`, поэтому `setup.sh` передаёт внешнему `lamp.sh` функцию-обёртку `mysql` → `mariadb`; без неё установка MariaDB завершалась ошибкой пароля.
+* **Проверено на тестовых серверах:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, переключение Apache → Angie → Apache), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, открытие портов 80/443 в UFW), Ubuntu 26.10 (Angie + PHP 8.5 + MariaDB). Для Ubuntu 26.10 официального репозитория Angie (`stonking`) ещё нет, поэтому `lamp.sh` 4.1.8 использует официальный пакет Angie для Ubuntu 24.04 (`noble`), а неподдерживаемое PPA `ondrej/php` не подключает, чтобы не ломать `apt update`. На Ubuntu 26.10 MariaDB 11.8 не ставит симлинк `mysql`: `lamp.sh` 4.1.8 сам использует клиент `mariadb`, а `setup.sh` дополнительно передаёт обёртку `mysql` → `mariadb` для совместимости со старыми версиями `lamp.sh`.
 
 ---
 
