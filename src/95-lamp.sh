@@ -37,6 +37,13 @@ return 1
 fi
 fi
 chmod +x "$lamp_script"
+# MariaDB 11.8 на Ubuntu 26.10+ поставляет только клиент mariadb, без
+# симлинка mysql, а внешний lamp.sh вызывает mysql. Пробрасываем обёртку
+# в дочерний bash, чтобы установка MariaDB отработала и на таких системах.
+if ! command_exists mysql && command_exists mariadb; then
+    mysql() { mariadb "$@"; }
+    export -f mysql
+fi
 echo ""
 echo "${colors[g]}Запуск lamp.sh...${colors[x]}"
 echo "${colors[c]}Скрипт останется в: $lamp_script${colors[x]}"

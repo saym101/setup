@@ -87,6 +87,7 @@ Generates `/etc/update-motd.d/20-server-info`, an ASCII-bordered "server info" p
 This script seamlessly integrates with my custom LAMP/LEMP installer:
 * **Project Link:** [saym101/-LAMP-Apache-Angie-PHP-](https://github.com/saym101/-LAMP-Apache-Angie-PHP-)
 * **Stack:** Supports Apache, Angie (Nginx fork), and PHP.
+* **Verified on test servers:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, Apache → Angie → Apache switch), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, opening ports 80/443 in UFW), Ubuntu 26.10 (Apache + PHP 8.5; Angie has no 26.10 repository yet, so lamp.sh keeps Apache, but it adds broken `angie.list` and ondrej sources that make `apt update` fail until removed from `/etc/apt/sources.list.d`). On Ubuntu 26.10 MariaDB 11.8 no longer ships the `mysql` symlink, so `setup.sh` exports a `mysql` → `mariadb` wrapper function to the external `lamp.sh`; without it MariaDB password setup failed.
 
 ---
 
@@ -144,7 +145,7 @@ The script encourages best practices and actively resists SSH lockouts:
 ---
 
 ## 📋 Requirements
-* **OS:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 20.04 / 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS. Other versions are untested — their support has either already ended or is about to.
+* **OS:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 20.04 / 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS, 26.10. Other versions are untested — their support has either already ended or is about to.
 * **Privileges:** Root access
 * Network module auto-detects whatever backend is installed (Netplan / NetworkManager / systemd-networkd / ifupdown) — no extra packages required beyond what your OS already ships with.
 

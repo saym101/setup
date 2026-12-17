@@ -87,6 +87,7 @@
 Скрипт бесшовно интегрируется с моим собственным установщиком LAMP/LEMP:
 * **Проект:** [saym101/-LAMP-Apache-Angie-PHP-](https://github.com/saym101/-LAMP-Apache-Angie-PHP-)
 * **Стек:** поддерживает Apache, Angie (форк Nginx) и PHP.
+* **Проверено на тестовых серверах:** Debian 12 (Angie + PHP 8.2 + MariaDB), Debian 13 (Angie + PHP 8.4 + MariaDB), Ubuntu 22.04 (Apache + PHP 8.1 + MariaDB, переключение Apache → Angie → Apache), Ubuntu 24.04 (Angie + PHP 8.3 + MariaDB, открытие портов 80/443 в UFW), Ubuntu 26.10 (Apache + PHP 8.5; Angie для 26.10 в репозитории ещё нет — lamp.sh оставляет Apache, но добавляет нерабочие `angie.list` и ondrej-источник, из-за которых падает `apt update`; до исправления lamp.sh эти файлы нужно удалить из `/etc/apt/sources.list.d`). На Ubuntu 26.10 MariaDB 11.8 не ставит симлинк `mysql`, поэтому `setup.sh` передаёт внешнему `lamp.sh` функцию-обёртку `mysql` → `mariadb`; без неё установка MariaDB завершалась ошибкой пароля.
 
 ---
 
@@ -144,7 +145,7 @@ sudo bash setup.sh --log
 ---
 
 ## 📋 Требования
-* **ОС:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 20.04 / 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS. Другие версии не тестируются — их поддержка либо уже закончилась, либо вот-вот закончится.
+* **ОС:** Debian 12 (Bookworm) / 13 (Trixie), Ubuntu 20.04 / 22.04 / 24.04 LTS, 25.04, 25.10, 26.04 LTS, 26.10. Другие версии не тестируются — их поддержка либо уже закончилась, либо вот-вот закончится.
 * **Права:** root
 * Сетевой модуль сам определяет установленный backend (Netplan / NetworkManager / systemd-networkd / ifupdown) — дополнительные пакеты сверх штатных не требуются.
 
