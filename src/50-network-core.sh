@@ -89,6 +89,11 @@ network_select_interface() {
 network_show_status() {
     local iface ip4 ip6 gw dns
     iface=$(network_get_default_interface)
+    # Без маршрута по умолчанию (например, установщик не записал шлюз)
+    # показываем интерфейс с глобальным IPv4, иначе строка выглядит пустой.
+    if [ -z "$iface" ]; then
+        iface=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR == 1 {print $2}')
+    fi
     [ -z "$iface" ] && iface="—"
     ip4=$(network_get_interface_ipv4 "$iface"); [ -z "$ip4" ] && ip4="—"
     ip6=$(network_get_interface_ipv6 "$iface"); [ -z "$ip6" ] && ip6="—"
@@ -100,6 +105,10 @@ network_show_status() {
     printf "%-22s%s\n" "IPv6:" "$ip6"
     printf "%-22s%s\n" "Gateway:" "$gw"
     printf "%-22s%s\n" "DNS:" "$dns"
+    if [ "$gw" = "—" ] && [ "$ip4" != "—" ]; then
+        echo "${colors[y]}Шлюз не задан: маршрута по умолчанию нет, внешняя сеть недоступна.${colors[x]}"
+        echo "${colors[y]}Задайте его в пункте 4 «Изменить gateway».${colors[x]}"
+    fi
 }
 
 network_show_full_config() {

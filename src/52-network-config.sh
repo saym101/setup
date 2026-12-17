@@ -107,6 +107,10 @@ network_configure_ipv4() {
         echo "${colors[r]}Некорректный gateway.${colors[x]}"
         return 1
     fi
+    if [ -z "$new_gw" ]; then
+        echo "${colors[y]}ВНИМАНИЕ: gateway пуст — маршрута по умолчанию не будет, внешняя сеть станет недоступна.${colors[x]}"
+        echo "${colors[y]}Обычно шлюз задаётся здесь; изменить только его можно в пункте 4.${colors[x]}"
+    fi
     local d
     for d in $new_dns; do
         if ! validate_ipv4 "$d" && ! validate_ipv6 "$d"; then
@@ -161,9 +165,71 @@ network_configure_dhcp() {
     esac
 }
 
+# Меняем только шлюз: IPv4, CIDR и DNS берутся из текущей конфигурации,
+# чтобы не заставлять вводить заново все параметры сети.
 network_configure_gateway() {
-    echo "${colors[c]}Изменение gateway выполняется через настройку IPv4 (адрес и DNS можно оставить прежними, нажимая Enter).${colors[x]}"
-    network_configure_ipv4
+    network_select_interface || return
+    local iface="$NET_SELECTED_IFACE"
+    network_require_backend "$iface" || return 1
+
+    if network_iface_uses_dhcp "$iface"; then
+        echo "${colors[r]}Интерфейс $iface получает адрес по DHCP — шлюз тоже приходит от DHCP-сервера.${colors[x]}"
+        echo "${colors[y]}Чтобы задать свой шлюз, сначала переключите интерфейс на статический IPv4:${colors[x]}"
+        echo "${colors[y]}пункт 3 «DHCP / статический IPv4» → 2. Static.${colors[x]}"
+        return 1
+    fi
+
+    local addr ip cidr cur_gw cur_dns new_gw
+    addr=$(network_get_interface_ipv4 "$iface")
+    ip="${addr%%/*}"
+    cidr="${addr##*/}"
+    if [ -z "$ip" ]; then
+        echo "${colors[r]}У $iface нет IPv4-адреса — сначала настройте статический IPv4.${colors[x]}"
+        return 1
+    fi
+    [ -n "$cidr" ] && [ "$cidr" != "$addr" ] || cidr=24
+    cur_gw=$(network_get_default_gateway)
+    cur_dns=$(network_get_dns)
+
+    echo "${colors[c]}Меняется только шлюз. IPv4 $ip/$cidr и DNS «${cur_dns:-—}» остаются как есть.${colors[x]}"
+    if [ -n "$cur_gw" ]; then
+        read -r -p "Новый gateway [$cur_gw] (Enter — отмена): " new_gw || return 0
+        [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+        new_gw="${new_gw:-$cur_gw}"
+    else
+        echo "${colors[y]}Сейчас шлюз не задан — без него нет маршрута по умолчанию и внешняя сеть недоступна.${colors[x]}"
+        read -r -p "Gateway (Enter — отмена): " new_gw || return 0
+        [ -n "$new_gw" ] || { echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+    fi
+
+    if ! validate_ipv4 "$new_gw"; then
+        echo "${colors[r]}Некорректный IPv4-gateway.${colors[x]}"
+        return 1
+    fi
+    if [ "$new_gw" = "$ip" ]; then
+        echo "${colors[r]}Gateway не может совпадать с IPv4-адресом интерфейса.${colors[x]}"
+        return 1
+    fi
+
+    echo
+    echo "${colors[y]}Будет применено:${colors[x]}"
+    echo "  IPv4:    $ip/$cidr (без изменений)"
+    echo "  Gateway: ${cur_gw:-—} → $new_gw"
+    echo "  DNS:     ${cur_dns:-—} (без изменений)"
+    echo
+    if [ "$running_via_ssh" -eq 1 ]; then
+        echo "${colors[y]}Вы подключены через SSH ($ssh_client_ip). Если трафик к вам идёт через старый${colors[x]}"
+        echo "${colors[y]}шлюз, сессия может оборваться.${colors[x]}"
+        confirm_dangerous "Применить новый gateway?" || { echo "${colors[c]}Отменено.${colors[x]}"; return 1; }
+    else
+        confirm "Применить новый gateway?" "n" || return 1
+    fi
+
+    if network_apply_config "$iface" "static" "$ip" "$cidr" "$new_gw" "$cur_dns"; then
+        network_show_after_change "$iface"
+    else
+        echo "${colors[r]}Применение конфигурации не выполнено.${colors[x]}"
+    fi
 }
 
 # --- DNS ---
