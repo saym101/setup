@@ -52,7 +52,7 @@ software_install_list() {
     local title="$1" list user_input pkg_array
     if [ "$APT_UPDATED" -eq 0 ]; then
         echo "${colors[y]}Обновление списка пакетов apt...${colors[x]}"
-        apt-get update
+        apt_get update
         APT_UPDATED=1
     fi
     list=$(software_normalize_list "$2")
@@ -71,7 +71,7 @@ software_install_list() {
         [[ -n "$user_input" ]] && break
     done
     read -r -a pkg_array <<< "$user_input"
-    if apt-get install -y "${pkg_array[@]}"; then
+    if apt_get install -y "${pkg_array[@]}"; then
         echo "${colors[y]}Установка «$title» завершена.${colors[x]}"
         software_configure_tmux "${pkg_array[@]}"
     else
@@ -116,14 +116,7 @@ setup_locale() {
     echo "${colors[g]}Текущая локаль: LANG=$current_locale${colors[x]}"
     if confirm "${colors[y]}Меняем локаль?${colors[x]}" "n"; then
         local default_locale="ru_RU.UTF-8"
-        if [ "$current_locale" = "$default_locale" ]; then
-            echo "${colors[y]}Текущая локаль уже установлена как '$default_locale'.${colors[x]}"
-            if ! confirm "${colors[y]}Всё равно хотите ввести другую локаль?${colors[x]}" "n"; then
-                echo "${colors[r]}Изменение локали отменено.${colors[x]}"
-                return
-            fi
-        fi
-        read -r -e -i "$default_locale" -p "Введите желаемую локаль (Enter с пустой строкой для отмены): " new_locale
+        read -r -e -i "$default_locale" -p "Введите желаемую локаль (Enter с пустой строкой для отмены): " new_locale || { echo; return 0; }
         if [ -z "$new_locale" ]; then
             echo "${colors[r]}Изменение локали отменено.${colors[x]}"
             return
@@ -145,7 +138,7 @@ setup_locale() {
                 return
             fi
             if ! dpkg -s locales >/dev/null 2>&1; then
-                apt-get update && apt-get install -y locales || { echo "${colors[r]}Не удалось установить пакет locales.${colors[x]}"; return; }
+                apt_get update && apt_get install -y locales || { echo "${colors[r]}Не удалось установить пакет locales.${colors[x]}"; return; }
             fi
             if ! grep -qE "^#?[[:space:]]*${new_locale} " /etc/locale.gen; then
                 echo "${colors[r]}Локаль '$new_locale' отсутствует в /etc/locale.gen.${colors[x]}"

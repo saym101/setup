@@ -131,6 +131,10 @@ network_diagnostics_menu() {
                     echo "${colors[g]}[OK] DNS резолвинг работает.${colors[x]}"
                 else
                     echo "${colors[r]}[FAIL] DNS резолвинг не работает.${colors[x]}"
+                    if [ -n "$(network_get_dns)" ] && ! network_dns_is_effective; then
+                        echo "${colors[y]}DNS записаны в конфиге, но не применены к резолверу (/etc/resolv.conf без nameserver).${colors[x]}"
+                        echo "${colors[y]}Откройте «Настроить DNS» → 3. Изменить DNS (весь список) и подтвердите список.${colors[x]}"
+                    fi
                 fi
                 ;;
             6)

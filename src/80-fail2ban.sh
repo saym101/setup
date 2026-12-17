@@ -11,7 +11,7 @@ setup_fail2ban() {
         echo "${colors[r]}Fail2ban не найден в системе.${colors[x]}"
         if confirm "${colors[y]}Установить fail2ban?${colors[x]}" "n"; then
             echo "${colors[y]}Устанавливаем fail2ban...${colors[x]}"
-            if apt-get update && apt-get install -y fail2ban; then
+            if apt_get update && apt_get install -y fail2ban; then
                 if ! command -v fail2ban-client >/dev/null 2>&1; then
                     echo "${colors[r]}Ошибка: fail2ban не установлен после выполнения команды.${colors[x]}"
                     return 1
@@ -87,7 +87,7 @@ setup_fail2ban() {
         local file
         while IFS= read -r file; do
             [ -f "$file" ] || continue
-            case "$(basename "$file")" in defaults*.conf) continue ;; esac
+            case "$(basename "$file")" in defaults*.conf|99-setup-sshd-journal.local) continue ;; esac
             awk '/^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
                 section = $0
                 gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", section)
@@ -277,12 +277,15 @@ FAIL2BAN_SSHD_OVERRIDE
                         if command -v angie &>/dev/null; then
                             jail_filter="nginx-http-auth"
                             jail_log="/var/log/angie/error.log"
+                        elif command -v nginx &>/dev/null; then
+                            jail_filter="nginx-http-auth"
+                            jail_log="/var/log/nginx/error.log"
                         elif command -v apache2 &>/dev/null; then
                             jail_filter="apache-auth"
                             jail_log="/var/log/apache2/error.log"
                         else
                             jail_filter=""
-                            jail_log="/var/log/syslog"
+                            jail_log=""
                         fi
                         ;;
                     3) jail_name="postfix"; jail_filter="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
@@ -341,7 +344,12 @@ FAIL2BAN_SSHD_OVERRIDE
                 esac
 
                 if [ -z "$jail_name" ] || [ -z "$jail_filter" ] || [ -z "$jail_port" ]; then
-                    echo "${colors[r]}Не удалось определить имя правила, фильтр или порт.${colors[x]}"
+                    if [ "$port_choice" = "2" ] && [ -z "$jail_filter" ]; then
+                        echo "${colors[r]}Веб-сервер (nginx / apache2 / angie) не найден в системе.${colors[x]}"
+                        echo "${colors[y]}Установите веб-сервер (пункт 11 LAMP/LEMP) и повторите, либо добавьте своё правило вручную.${colors[x]}"
+                    else
+                        echo "${colors[r]}Не удалось определить имя правила, фильтр или порт.${colors[x]}"
+                    fi
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
                 fi
@@ -594,6 +602,10 @@ COMMUNIGATE_UNIT
                     if confirm "${colors[r]}Продолжить удаление?${colors[x]}" "n"; then
                         if remove_jail_section "$del_file" "$del_jail"; then
                             echo "${colors[g]}Секция [$del_jail] удалена.${colors[x]}"
+                            if ! grep -qE '^[[:space:]]*\[[^]]+\]' "$del_file" 2>/dev/null; then
+                                rm -f "$del_file"
+                                echo "${colors[c]}Файл $del_file больше не содержит секций и удалён.${colors[x]}"
+                            fi
                             if confirm "${colors[y]}Перезапустить Fail2Ban сейчас?${colors[x]}" "y"; then
                                 if systemctl restart fail2ban && systemctl is-active --quiet fail2ban; then
                                     echo "${colors[g]}Fail2Ban перезапущен.${colors[x]}"
@@ -748,7 +760,11 @@ COMMUNIGATE_UNIT
                 fi
                 cg_status="не активен"
                 systemctl is-active --quiet fail2ban-communigate-logwatch.service && cg_status="активен"
-                cg_watcher_enabled=$(systemctl is-enabled fail2ban-communigate-logwatch.service 2>/dev/null || echo "не включён")
+                if cg_watcher_enabled=$(systemctl is-enabled fail2ban-communigate-logwatch.service 2>/dev/null); then
+                    :
+                else
+                    cg_watcher_enabled="не включён"
+                fi
                 echo "Watcher: $cg_status, автозапуск: $cg_watcher_enabled"
                 echo "Скрипт watcher: /usr/local/sbin/fail2ban-communigate-logwatch"
                 echo "Unit: /etc/systemd/system/fail2ban-communigate-logwatch.service"

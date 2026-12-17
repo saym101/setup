@@ -45,6 +45,12 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# apt-get с ожиданием блокировки dpkg: на свежих системах unattended-upgrades
+# или apt-daily могут держать lock, и установка без ожидания падает.
+apt_get() {
+    apt-get -o DPkg::Lock::Timeout=180 "$@"
+}
+
 # Пакет есть в индексе apt (для выбора правильного имени пакета между
 # версиями дистрибутива, где имя меняется). Требует свежего apt-get update.
 apt_pkg_available() {
@@ -57,10 +63,10 @@ install_package() {
         return 0
     fi
     if [ "$APT_UPDATED" -eq 0 ]; then
-        apt-get update
+        apt_get update
         APT_UPDATED=1
     fi
-    apt-get install -y "$pkg"
+    apt_get install -y "$pkg"
 }
 
 require_command() {

@@ -374,11 +374,12 @@ ufw_route_rule() {
         fi
     fi
 
+    # UFW требует, чтобы интерфейсы (in on / out on) шли до from/to.
     cmd=(ufw route "$action")
-    [ -n "$src" ] && cmd+=(from "$src")
-    [ -n "$dst" ] && cmd+=(to "$dst")
     [ -n "$iface_in" ] && cmd+=(in on "$iface_in")
     [ -n "$iface_out" ] && cmd+=(out on "$iface_out")
+    [ -n "$src" ] && cmd+=(from "$src")
+    [ -n "$dst" ] && cmd+=(to "$dst")
     [ -n "$port" ] && cmd+=(port "$port")
 
     echo "${colors[y]}Будет выполнено: ${cmd[*]}${colors[x]}"
@@ -668,6 +669,8 @@ ufw_rule_builder() {
     cmd=(ufw)
     if [ "$direction" = "route" ]; then
         cmd+=(route "$action")
+        # Для route интерфейс задаётся как входящий (in on) и должен идти до from/to.
+        [ -n "$iface" ] && cmd+=(in on "$iface")
     else
         cmd+=("$action" "$direction")
         [ -n "$iface" ] && cmd+=(on "$iface")

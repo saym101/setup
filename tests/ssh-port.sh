@@ -14,6 +14,8 @@ restore_file() { cp "$2" "$1"; }
 confirm() { return 0; }
 ufw_is_installed() { return 1; }
 sleep() { :; }
+# В юнит-тесте нет реального sshd, проверку TCP-подключения имитируем.
+ssh_tcp_accepts() { return 0; }
 sshd() {
     if [ "$1" = -t ]; then
         [ "$scenario" != invalid ]

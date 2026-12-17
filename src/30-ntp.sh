@@ -6,7 +6,7 @@ install_chrony() {
     echo "${colors[g]}Установка Chrony${colors[x]}"
     if command_exists chronyc && [ -f /etc/chrony/chrony.conf ]; then
         echo "${colors[y]}Chrony уже установлен.${colors[x]}"
-    elif apt-get update && apt-get install -y chrony; then
+    elif apt_get update && apt_get install -y chrony; then
         echo "${colors[y]}Chrony успешно установлен (конфиг по умолчанию).${colors[x]}"
     else
         echo "${colors[r]}Ошибка при установке Chrony.${colors[x]}"

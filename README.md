@@ -18,18 +18,20 @@ A full network-configuration submenu that never assumes `eth0` and never guesses
 * **Conflicts:** ownership is checked again before writing settings. Multiple confirmed owners of one interface block the change; an inactive alternative ifupdown configuration is reported as a warning. Configurations are not deleted and managers are not switched automatically.
 * **Detection limits:** validating Netplan source YAML requires `python3` and `python3-yaml` (normal Netplan dependencies). Ethernet definitions must match an individual interface. Shared networkd files without exact `Name=interface`, native networkd drop-ins, separate `[Route]`/`[Address]` sections during IPv4 changes, and ambiguous configuration sources are not rewritten automatically; the reason is displayed.
 * Startup displays the OS from `/etc/os-release` and warns about releases outside the target list. OS detection does not choose the network backend. Isolated checks: `bash tests/network-backend.sh setup.sh` (requires Python with PyYAML).
-* Static IPv4 / DHCP toggle, gateway, multi-server DNS (add/edit/remove), IPv6 (SLAAC/DHCPv6/static/disable), static routes, MTU, MAC address change (specific or random), DHCP client-id normalization, per-interface up/down, and a network service restart.
+* Static IPv4 / DHCP toggle, gateway, multi-server DNS (add/edit/remove), IPv6 (SLAAC/DHCPv6/static/disable), static routes (deletion hides kernel routes and warns separately about the default route; an added runtime route lasts until reboot), MTU, MAC address change (specific or random), DHCP client-id normalization, per-interface up/down, and a network service restart. MTU and MAC changes persist in netplan, NetworkManager, systemd-networkd and ifupdown configs.
 * **Gateway-only change:** a dedicated menu item changes just the gateway — IPv4, CIDR and DNS are taken from the current configuration and not asked again. A missing gateway (e.g. the installer never wrote one) is highlighted in the menu header and with a warning.
 * **DNS changes only apply to static IPv4:** on DHCP the address and DNS come from the DHCP server, so the script refuses to change DNS and tells you to switch to static first (previously "change DNS" silently turned a DHCP interface static). On static interfaces DNS survives reboots and is registered via `resolvectl` on systemd-resolved systems.
-* **IPv6 works on every backend:** disabling survives reboots and isn't reverted by the network service (persisted via `/etc/sysctl.d` plus `nmcli ipv6.method`, a netplan override, `systemd-networkd`); static IPv6 is written for netplan (`accept-ra: false`), NetworkManager and `systemd-networkd` (`Address=`/`Gateway=`, `DHCP=ipv4`, `IPv6AcceptRA=false`) — previously networkd did not write the address or gateway at all.
+* **IPv6 works on every backend:** disabling survives reboots and isn't reverted by the network service (persisted via `/etc/sysctl.d` plus `nmcli ipv6.method`, a netplan override, `systemd-networkd`); static IPv6 is written for netplan (`accept-ra: false`), NetworkManager, `systemd-networkd` (`Address=`/`Gateway=`, `DHCP=ipv4`, `IPv6AcceptRA=false`) and ifupdown (`iface <iface> inet6 static`), while enabling/disabling on ifupdown writes or removes that stanza.
 * **DHCP client-id normalization:** cloud-init/Proxmox images send a DUID instead of the plain MAC to the DHCP server by default (showing up as a long hex string in your router's lease table) — this menu item forces the client-id back to the MAC for any backend.
 * Full diagnostics submenu: `ip addr/link/route`, gateway/DNS checks, ping, open local ports, active connections, remote TCP port check.
 * Hostname configuration lives here.
-* **Safety net:** Netplan changes apply via `netplan try` (automatic rollback if not confirmed within 120s); on failure every yaml file is restored from the backup, and cloud-init network management is disabled. Other backends get a confirmation window plus a detached watchdog (`setsid`) that reverts the change even if the SSH session drops (SIGHUP). Any change to IP/gateway/interface state made over an active SSH session shows an explicit warning before it's applied.
+* **Safety net:** in an interactive terminal Netplan changes apply via `netplan try` (automatic rollback if not confirmed within 120s). Acceptance is detected from the actual output (`Configuration accepted`) and by verifying the applied configuration, because `netplan try` exits with code 0 even when it reverts and reverts instantly without a TTY; outside a terminal the script uses `netplan apply` and verifies the result. On rollback/failure every yaml file is restored from the backup, and cloud-init network management is disabled. Other backends get a confirmation window plus a detached watchdog (`setsid`) that reverts the change even if the SSH session drops (SIGHUP). Any change to IP/gateway/interface state over an active SSH session shows an explicit warning before it's applied. The DNS menu's "restore previous settings" item restores the last snapshot for netplan as well as ifupdown/networkd.
 * **Menu UX:** menus no longer clear the screen, so network info, listening ports and UFW rules stay visible after returning from a submenu; empty input or Ctrl-D in any menu goes one step back (exits from the main menu), and UFW rule submenus show the current numbered rules in their header.
 
 ### 🌍 NTP
 Timezone and `chrony` (NTP) configuration share one submenu. Item 4 shows the time, timezone, configured `server`/`pool`/`peer` directives with options (`chronyd -p`, expanding `include`/`confdir`), `sourcedir` directories, and a separate list of current `chronyc sources`.
+
+All `apt-get` calls wait for the dpkg lock for up to 180 seconds (`DPkg::Lock::Timeout`), so installs don't fail when `apt-daily`/`unattended-upgrades` still holds the lock on a fresh system.
 
 ### 🔒 Hardened SSH
 
@@ -62,11 +64,12 @@ Main menu item 5 manages root SSH access:
 
 ### 🧱 UFW (Firewall)
 Rebuilt as a full firewall-management console: service control, rule viewing, quick port/protocol rules, IP & subnet rules (including source→port), numbered rule deletion, interface rules, outgoing rules, routed/forward rules, a dedicated SSH-protection menu (allow current port, restrict to an IP/subnet, `ufw limit`), application profiles, logging levels, default policies, an advanced rule builder with a plain-English preview before anything is applied, and rule backup/restore.
-* Enabling UFW always guarantees the **configured** SSH port has an allow rule first.
+* Enabling UFW always guarantees the **configured** SSH port has an allow rule first; the check also looks at `ufw show added`, so it works while UFW is disabled.
 * Deleting or denying anything touching your SSH port, session port, or current client IP requires typing `YES` to confirm.
+* Routed rules, `interface -> interface` shortcuts and the advanced rule builder emit arguments in the order `ufw` accepts (`in on`/`out on` before `from`/`to`).
 
 ### 👤 User Management
-Add new sudo users with automatic SSH key deployment and credentials logging (unchanged from the original workflow).
+Add new sudo users with automatic SSH key deployment and credentials logging. The password is set right away (no forced password change at first login), so password and key logins work immediately; the user should still change the temporary password with `passwd` after the first login.
 
 ### 🛡 Fail2Ban
 Protect SSH, Web, and Mail services from brute-force attacks with automatic port-conflict checking. The SSH jail always follows whatever port is currently configured — including a port you just changed in the same session.

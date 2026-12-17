@@ -321,13 +321,30 @@ network_configure_dns() {
                 local del_dns_ip remaining
                 read -r -p "IP DNS-сервера для удаления: " del_dns_ip || continue
                 [ -n "$del_dns_ip" ] || continue
-                remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | tr '\n' ' ')
+                remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | xargs)
                 network_dns_apply "$remaining"
                 ;;
             5)
-                if [ -n "$NET_REVERT_BACKUP_FILE" ]; then
+                if [ -n "$NET_REVERT_NETPLAN_DIR" ] && [ -d "$NET_REVERT_NETPLAN_DIR" ]; then
+                    echo "${colors[y]}Резервная копия текущей сессии: $NET_REVERT_NETPLAN_DIR${colors[x]}"
+                    if confirm "Восстановить эту резервную копию?" "n"; then
+                        network_netplan_restore_dir "$NET_REVERT_NETPLAN_DIR"
+                        netplan apply
+                        network_show_after_change "$(network_get_default_interface)"
+                    fi
+                elif [ -n "$NET_REVERT_BACKUP_FILE" ] && [ -f "$NET_REVERT_BACKUP_FILE" ]; then
                     echo "${colors[y]}Резервная копия текущей сессии: $NET_REVERT_BACKUP_FILE${colors[x]}"
-                    confirm "Восстановить эту резервную копию?" "n" && restore_file "$NET_REVERT_TARGET_FILE" "$NET_REVERT_BACKUP_FILE"
+                    if confirm "Восстановить эту резервную копию?" "n"; then
+                        restore_file "$NET_REVERT_TARGET_FILE" "$NET_REVERT_BACKUP_FILE"
+                        case "$NET_BACKEND" in
+                            interfaces)
+                                local riface="${NET_REVERT_IFACE:-$(network_get_default_interface)}"
+                                ifdown "$riface" 2>/dev/null; ifup "$riface"
+                                ;;
+                            networkd) systemctl restart systemd-networkd ;;
+                        esac
+                        network_show_after_change "$(network_get_default_interface)"
+                    fi
                 else
                     echo "${colors[c]}Нет сохранённой резервной копии в этой сессии.${colors[x]}"
                 fi
@@ -401,6 +418,9 @@ network_disable_ipv6() {
                 systemctl restart systemd-networkd
             fi
             ;;
+        interfaces)
+            network_interfaces_ipv6_write "$iface" none
+            ;;
     esac
 }
 
@@ -420,8 +440,7 @@ network_enable_ipv6() {
             fi
             ;;
         netplan)
-            network_netplan_ipv6_write "$iface" "auto"
-            netplan try --timeout 120
+            network_netplan_ipv6_set "$iface" "auto"
             ;;
         networkd)
             local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
@@ -430,6 +449,11 @@ network_enable_ipv6() {
             sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
             sed -i '/^\[Network\]/a LinkLocalAddressing=yes\nIPv6AcceptRA=true' "$netfile"
             systemctl restart systemd-networkd
+            ;;
+        interfaces)
+            # Убираем статическую inet6-стазу: автонастройка и link-local
+            # включаются ядром автоматически после disable_ipv6=0.
+            network_interfaces_ipv6_write "$iface" none
             ;;
     esac
 }
@@ -520,11 +544,21 @@ network_configure_ipv6() {
                     fi
                     ;;
                 netplan)
-                    network_netplan_ipv6_write "$iface" "static" "$new_ip6" "$new_prefix" "$new_gw6"
-                    netplan try --timeout 120
+                    network_netplan_ipv6_set "$iface" "static" "$new_ip6" "$new_prefix" "$new_gw6" || return 1
                     ;;
                 networkd)
                     network_networkd_ipv6_static_write "$iface" "$new_ip6" "$new_prefix" "$new_gw6"
+                    ;;
+                interfaces)
+                    network_interfaces_ipv6_write "$iface" static "$new_ip6" "$new_prefix" "$new_gw6" || return 1
+                    # Применяем сразу, не перезапуская IPv4/SSH: адрес и маршрут
+                    # добавляются в ядро, а при загрузке их поднимет ifupdown.
+                    ip -6 addr replace "${new_ip6}/${new_prefix}" dev "$iface" || \
+                        echo "${colors[r]}Не удалось добавить IPv6-адрес сейчас (после перезагрузки применится конфигурация).${colors[x]}"
+                    if [ -n "$new_gw6" ]; then
+                        ip -6 route replace default via "$new_gw6" dev "$iface" || \
+                            echo "${colors[r]}Не удалось добавить IPv6-маршрут по умолчанию (проверьте шлюз).${colors[x]}"
+                    fi
                     ;;
                 *) echo "${colors[c]}Автоматическая настройка IPv6 для этого backend не реализована. При необходимости используйте 'ip -6 addr add' вручную.${colors[x]}" ;;
             esac
@@ -568,23 +602,45 @@ network_route_add() {
     confirm "Добавить маршрут?" "y" || return
     if "${cmd[@]}"; then
         echo "${colors[g]}[OK] Маршрут добавлен.${colors[x]}"
+        echo "${colors[c]}Маршрут действует до перезагрузки (runtime).${colors[x]}"
     else
         echo "${colors[r]}[ERROR] Не удалось добавить маршрут.${colors[x]}"
     fi
 }
 
 network_route_delete() {
-    local num target
-    ip route show | nl -w2 -s') '
-    read -r -p "Номер маршрута для удаления: " num || return
+    local num target line i=1
+    local list=()
+    # Маршруты ядра (подключённая подсеть, proto kernel) не относятся к
+    # добавленным вручную — не показываем их и не даём случайно удалить.
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            *"proto kernel"*) continue ;;
+        esac
+        list+=("$line")
+        printf '%2d) %s\n' "$i" "$line"
+        i=$((i + 1))
+    done < <(ip route show)
+    if [ "${#list[@]}" -eq 0 ]; then
+        echo "${colors[c]}Статических маршрутов для удаления нет (маршруты ядра не показываются).${colors[x]}"
+        return
+    fi
+    read -r -p "Номер маршрута для удаления (Enter — отмена): " num || return
     [ -n "$num" ] || return
-    target=$(ip route show | sed -n "${num}p")
-    if [ -z "$target" ]; then
+    if [[ ! "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 1 ] || [ "$num" -gt "${#list[@]}" ]; then
         echo "${colors[r]}Маршрут не найден.${colors[x]}"
         return
     fi
+    target="${list[$((num - 1))]}"
     echo "Будет удалён: $target"
-    confirm_dangerous "Удалить этот маршрут?" || return
+    case "$target" in
+        default*)
+            echo "${colors[r]}ВНИМАНИЕ: это маршрут по умолчанию — после удаления пропадёт внешняя сеть.${colors[x]}"
+            confirm_dangerous "Удалить маршрут по умолчанию?" || return
+            ;;
+        *) confirm_dangerous "Удалить этот маршрут?" || return ;;
+    esac
     # shellcheck disable=SC2086
     if ip route del $target; then
         echo "${colors[g]}[OK] Маршрут удалён.${colors[x]}"
@@ -646,11 +702,45 @@ network_change_mtu() {
                 echo "    ${NET_CONFIG_ID:-$iface}:"
                 echo "      mtu: ${new_mtu}"
             } > "$file"
+            chmod 600 "$file"
             netplan apply
             ;;
         networkmanager)
             local conn; conn=$(network_nm_get_connection "$iface")
             [ -n "$conn" ] && nmcli con mod "$conn" 802-3-ethernet.mtu "$new_mtu"
+            ;;
+        networkd)
+            local nf; nf=$(network_networkd_edit_file "$iface") || return 1
+            if [ -f "$nf" ]; then
+                backup_file "$nf" >/dev/null
+                if grep -q '^\[Link\]' "$nf"; then
+                    if grep -q '^MTUBytes=' "$nf"; then
+                        sed -i "s/^MTUBytes=.*/MTUBytes=$new_mtu/" "$nf"
+                    else
+                        sed -i "/^\[Link\]/a MTUBytes=$new_mtu" "$nf"
+                    fi
+                else
+                    printf '\n[Link]\nMTUBytes=%s\n' "$new_mtu" >> "$nf"
+                fi
+                systemctl restart systemd-networkd
+                echo "${colors[g]}MTU сохранён в $nf${colors[x]}"
+            fi
+            ;;
+        interfaces)
+            local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+            if [ -f "$file" ]; then
+                backup_file "$file" >/dev/null
+                tmp=$(mktemp)
+                awk -v iface="$iface" -v mtu="$new_mtu" '
+                    $1 == "iface" { in_if = ($2 == iface && $3 == "inet") }
+                    $1 == "auto" || $1 == "allow-hotplug" || $1 == "source" || $1 == "source-directory" || $1 == "mapping" { in_if = 0 }
+                    in_if && $1 == "mtu" { next }
+                    { print }
+                    in_if && $1 == "iface" { print "    mtu " mtu }
+                ' "$file" > "$tmp" && cat "$tmp" > "$file"
+                rm -f "$tmp"
+                echo "${colors[g]}MTU сохранён в $file (строка mtu)${colors[x]}"
+            fi
             ;;
         *) echo "${colors[c]}Значение применено только на время работы (runtime). Для постоянства отредактируйте конфигурацию backend вручную.${colors[x]}" ;;
     esac
@@ -712,6 +802,7 @@ network_change_mac() {
                 echo "    ${NET_CONFIG_ID:-$iface}:"
                 echo "      macaddress: ${new_mac}"
             } > "$file"
+            chmod 600 "$file"
             netplan apply
             ;;
         networkmanager)
@@ -730,12 +821,21 @@ network_change_mac() {
             echo "${colors[y]}Файл $link_file создан. Правило udev применится при следующей загрузке/пересоздании интерфейса.${colors[x]}"
             ;;
         interfaces)
-            if grep -qE "^iface[[:space:]]+${iface}[[:space:]]" "$NET_BACKEND_FILE" 2>/dev/null; then
-                backup_file "$NET_BACKEND_FILE" >/dev/null
-                sed -i -E "/^iface[[:space:]]+${iface}[[:space:]]/a\\    hwaddress ether ${new_mac}" "$NET_BACKEND_FILE"
-                echo "${colors[y]}Добавлена строка 'hwaddress ether' в $NET_BACKEND_FILE.${colors[x]}"
+            local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+            if grep -qE "^iface[[:space:]]+${iface}[[:space:]]+inet[[:space:]]" "$file" 2>/dev/null; then
+                backup_file "$file" >/dev/null
+                tmp=$(mktemp)
+                awk -v iface="$iface" -v mac="$new_mac" '
+                    $1 == "iface" { in_if = ($2 == iface && $3 == "inet") }
+                    $1 == "auto" || $1 == "allow-hotplug" || $1 == "source" || $1 == "source-directory" || $1 == "mapping" { in_if = 0 }
+                    in_if && $1 == "hwaddress" { next }
+                    { print }
+                    in_if && $1 == "iface" { print "    hwaddress ether " mac }
+                ' "$file" > "$tmp" && cat "$tmp" > "$file"
+                rm -f "$tmp"
+                echo "${colors[y]}Добавлена строка 'hwaddress ether' в $file.${colors[x]}"
             else
-                echo "${colors[c]}Секция iface для $iface не найдена в $NET_BACKEND_FILE — MAC изменён только на время работы (runtime).${colors[x]}"
+                echo "${colors[c]}Секция iface для $iface не найдена в $file — MAC изменён только на время работы (runtime).${colors[x]}"
             fi
             ;;
         *) echo "${colors[c]}MAC изменён только на время работы (runtime). Для постоянства настройте backend вручную.${colors[x]}" ;;

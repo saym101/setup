@@ -176,6 +176,79 @@ network_netplan_restore_dir() {
 }
 
 
+# netplan try возвращает 0 и при принятии, и при откате, а при stdin не-терминале
+# (EOF) мгновенно откатывает применённую конфигурацию, оставляя YAML изменённым.
+# Поэтому try запускаем только в интерактивном терминале и судим по выводу
+# ("Configuration accepted"), иначе применяем через netplan apply и проверяем
+# фактическое состояние.
+network_netplan_try_apply() {
+    local out
+    if [ -t 0 ]; then
+        out=$(mktemp)
+        netplan try --timeout 120 2>&1 | tee "$out"
+        if grep -q "Configuration accepted" "$out"; then
+            rm -f "$out"
+            return 0
+        fi
+        rm -f "$out"
+        return 1
+    fi
+    netplan apply
+}
+
+network_netplan_active_matches() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5"
+    [ "$mode" = "dhcp" ] && return 0
+    [ "$(network_get_interface_ipv4 "$iface")" = "${ip}/${cidr}" ] || return 1
+    if [ -n "$gw" ] && [ "$(network_get_default_gateway)" != "$gw" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Записать IPv6-оверрайд netplan и применить его с откатом при отклонении.
+network_netplan_ipv6_set() {
+    local iface="$1" mode="$2" ip6="$3" prefix="$4" gw6="$5"
+    local file="/etc/netplan/91-setup-sh-${iface}-ipv6.yaml" old="" rc=0
+    if [ -f "$file" ]; then
+        old=$(mktemp)
+        cp -p "$file" "$old" || old=""
+    fi
+    network_netplan_ipv6_write "$iface" "$mode" "$ip6" "$prefix" "$gw6"
+    if ! netplan generate; then
+        echo "${colors[r]}Ошибка в конфигурации netplan (IPv6).${colors[x]}"
+        rc=1
+    elif [ -t 0 ]; then
+        echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
+        if network_netplan_try_apply; then
+            rc=0
+        else
+            echo "${colors[r]}Изменения IPv6 отклонены или произошёл откат.${colors[x]}"
+            rc=1
+        fi
+    elif network_netplan_try_apply; then
+        rc=0
+    else
+        echo "${colors[r]}Не удалось применить IPv6-конфигурацию (netplan apply).${colors[x]}"
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ] && [ "$mode" = "static" ] && \
+        ! ip -6 -o addr show dev "$iface" 2>/dev/null | grep -qF "${ip6}/"; then
+        echo "${colors[r]}IPv6-адрес ${ip6}/${prefix} не появился на $iface.${colors[x]}"
+        rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        if [ -n "$old" ] && [ -f "$old" ]; then
+            cp -p "$old" "$file"
+        else
+            rm -f "$file"
+        fi
+        netplan apply >/dev/null 2>&1 || true
+    fi
+    [ -n "$old" ] && rm -f "$old"
+    return "$rc"
+}
+
 network_apply_netplan() {
     local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
     local backup_dir file errfile yaml
@@ -187,6 +260,7 @@ network_apply_netplan() {
     done
     mkdir -p "$backup_dir"
     cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null || true
+    NET_REVERT_NETPLAN_DIR="$backup_dir"
     prune_backup_dirs "$BACKUP_DIR" "netplan_*"
     # cloud-init при следующей загрузке перегенерирует 50-cloud-init.yaml и
     # вернёт старую сеть. Отключаем управление сетью cloud-init, если он есть.
@@ -222,15 +296,19 @@ network_apply_netplan() {
         return 1
     fi
     echo "${colors[y]}Backup сохранён в: $backup_dir${colors[x]}"
-    echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
-    if netplan try --timeout 120; then
+    if [ -t 0 ]; then
+        echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
+    else
+        echo "${colors[y]}Применяем через 'netplan apply'...${colors[x]}"
+    fi
+    if network_netplan_try_apply && network_netplan_active_matches "$iface" "$mode" "$ip" "$cidr" "$gw"; then
         echo "${colors[g]}Конфигурация применена и подтверждена.${colors[x]}"
         echo "${colors[c]}Файл: $file; бэкап: $backup_dir${colors[x]}"
         return 0
     else
-        echo "${colors[r]}Изменения отклонены или произошёл откат.${colors[x]}"
+        echo "${colors[r]}Изменения отклонены, откатились или не применились.${colors[x]}"
         network_netplan_restore_dir "$backup_dir"
-        netplan apply
+        netplan apply >/dev/null 2>&1 || true
         return 1
     fi
 }
@@ -339,6 +417,35 @@ network_apply_networkd() {
 
 
 # --- /etc/network/interfaces ---
+# Управление IPv6-стазой для ifupdown (Debian 12/13):
+#   mode=static — добавить/заменить iface <iface> inet6 static
+#   mode=none   — удалить нашу(и любые) inet6-стазу (автоконфигурация/link-local
+#                 работают по умолчанию, без стазы)
+network_interfaces_ipv6_write() {
+    local iface="$1" mode="$2" ip6="$3" prefix="$4" gw6="$5"
+    local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+    [ -f "$file" ] || { echo "${colors[r]}Файл $file не найден.${colors[x]}"; return 1; }
+    backup_file "$file" >/dev/null || return 1
+    tmp=$(mktemp)
+    awk -v iface="$iface" '
+        $1 == "iface" && $2 == iface && $3 == "inet6" { skip = 1; next }
+        $1 == "iface" || $1 == "auto" || $1 == "allow-hotplug" || \
+        $1 == "source" || $1 == "source-directory" || $1 == "mapping" { skip = 0 }
+        !skip { print }
+    ' "$file" > "$tmp"
+    if [ "$mode" = "static" ]; then
+        {
+            echo ""
+            echo "iface ${iface} inet6 static"
+            echo "    address ${ip6}/${prefix}"
+            [ -n "$gw6" ] && echo "    gateway ${gw6}"
+        } >> "$tmp"
+    fi
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
+}
+
 network_cidr_to_netmask() {
     local cidr="$1" i mask="" full_octets partial
     full_octets=$((cidr / 8))

@@ -269,8 +269,12 @@ ssh_authorize_public_key() {
         fi
     fi
     if ! {
-        cat "$snapshot"
-        printf '\n%s\n' "$public_key"
+        if [ -s "$snapshot" ]; then
+            cat "$snapshot"
+            printf '\n%s\n' "$public_key"
+        else
+            printf '%s\n' "$public_key"
+        fi
     } > "$replacement" || ! ssh_commit_authorized_keys "$snapshot" "$replacement" "$existed"; then
         result=1
     fi
@@ -448,8 +452,22 @@ ssh_apply_listener() {
     fi
 }
 
+ssh_tcp_accepts() {
+    local port="$1" attempt
+    for attempt in 1 2 3 4 5; do
+        if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 # В режиме ssh.socket слушатель принадлежит systemd, а не процессу sshd,
 # поэтому проверять имя процесса бессмысленно — проверяем только порт.
+# Дополнительно проверяем реальное TCP-подключение по IPv4 (127.0.0.1):
+# бывало, что сокет слушал только IPv6, ss показывал порт, а IPv4-клиенты
+# получали Connection refused.
 ssh_wait_for_port() {
     local port="$1" socket_active="${2:-0}" attempt
     for ((attempt = 0; attempt < 5; attempt++)); do
@@ -461,7 +479,7 @@ ssh_wait_for_port() {
                     if (addr == port) found = 1
                 }
                 END {exit !found}
-            '; then
+            ' && ssh_tcp_accepts "$port"; then
                 return 0
             fi
         elif ss -H -lntp 2>/dev/null | awk -v port="$port" '
@@ -471,7 +489,7 @@ ssh_wait_for_port() {
                 if (addr == port && $0 ~ /"sshd(-session)?"/) found = 1
             }
             END {exit !found}
-        '; then
+        ' && ssh_tcp_accepts "$port"; then
             return 0
         fi
         sleep 1
@@ -540,7 +558,7 @@ change_ssh_port() {
         return 1
     fi
 
-    effective_ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -nu)
+    effective_ports=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2}' | sort -nu)
     if [ "$effective_ports" != "$new_port" ]; then
         echo "${colors[r]}Итоговые порты sshd: $effective_ports. Проверьте Port в Include-файлах; изменение отменено.${colors[x]}"
         restore_file "$sshconfigfile" "$backup"
@@ -558,7 +576,8 @@ change_ssh_port() {
         {
             echo "[Socket]"
             echo "ListenStream="
-            echo "ListenStream=$new_port"
+            echo "ListenStream=0.0.0.0:${new_port}"
+            echo "ListenStream=[::]:${new_port}"
         } > "$socket_dropin" || { restore_file "$sshconfigfile" "$backup"; rm -f "$errfile"; return 1; }
         chmod 644 "$socket_dropin"
         echo "${colors[c]}ssh.socket: ListenStream=$new_port ($socket_dropin)${colors[x]}"

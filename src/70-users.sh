@@ -58,7 +58,7 @@ add_new_user() {
             local per_page=36 cols=3 page=0
             local total_pages=$(( (total_users + per_page - 1) / per_page ))
             while true; do
-                clear
+                menu_break
                 echo "${colors[g]}=== Существующие пользователи (страница $((page + 1)) из $total_pages) ===${colors[x]}"
                 echo "---------------------------------"
                 local start=$((page * per_page))
@@ -106,10 +106,10 @@ add_new_user() {
             echo "${colors[r]}В системе нет обычных пользователей.${colors[x]}"
         fi
 
-        clear
+        menu_break
         echo "${colors[g]}=== Создание нового пользователя ===${colors[x]}"
         while true; do
-            read -r -p "Введите имя: " new_user
+            read -r -p "Введите имя: " new_user || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
             if [[ "$new_user" =~ ^[a-zA-Z0-9_]+$ ]] && ! id -u "$new_user" >/dev/null 2>&1; then
                 break
             else
@@ -118,15 +118,19 @@ add_new_user() {
         done
 
         while true; do
-            read -s -r -p "Введите пароль: " new_user_password; echo
-            read -s -r -p "Повторите пароль: " new_user_password_confirm; echo
+            read -s -r -p "Введите пароль: " new_user_password || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+            echo
+            read -s -r -p "Повторите пароль: " new_user_password_confirm || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+            echo
             [ -n "$new_user_password" ] && [ "$new_user_password" = "$new_user_password_confirm" ] && break
             echo "${colors[r]}Пароли не совпадают или пустые.${colors[x]}"
         done
 
-        useradd -m -s /bin/bash "$new_user"
+        if ! useradd -m -s /bin/bash "$new_user"; then
+            echo "${colors[r]}Не удалось создать пользователя '$new_user'.${colors[x]}"
+            return 1
+        fi
         chpasswd <<< "$new_user:$new_user_password"
-        chage -d 0 "$new_user"
 
         local user_ssh_dir="/home/$new_user/.ssh"
         mkdir -p "$user_ssh_dir"
@@ -199,6 +203,7 @@ add_new_user() {
 
         touch "/home/$new_user/.bashrc"
         chown "$new_user:$new_user" "/home/$new_user/.bashrc"
-        echo "${colors[y]}Пользователь '$new_user' настроен и готов к входу по ключу.${colors[x]}"
+        echo "${colors[y]}Пользователь '$new_user' настроен и готов к входу по паролю и ключу.${colors[x]}"
+        echo "${colors[c]}Пароль временный — попросите пользователя сменить его командой passwd после первого входа.${colors[x]}"
     fi
 }

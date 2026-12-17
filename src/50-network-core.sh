@@ -21,12 +21,30 @@ network_get_interface_ipv6() {
 }
 
 network_get_dns() {
-    local dns
+    local dns f
     if command_exists resolvectl; then
         dns=$(resolvectl dns 2>/dev/null | awk -F': ' '{print $2}')
     fi
     if [ -z "$dns" ]; then
         dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null)
+    fi
+    # Если резолвер пуст (/etc/resolv.conf без nameserver — типично для
+    # ifupdown без resolvconf, где dns-nameservers молча игнорируется),
+    # берём DNS из конфигурации ifupdown, чтобы не потерять их при
+    # следующем применении настроек и показать реальные значения.
+    if [ -z "$dns" ]; then
+        dns=$(
+            declare -A NET_IF_SEEN=()
+            while IFS= read -r f; do
+                val=$(awk '$1 == "dns-nameservers" {
+                    for (i = 2; i <= NF; i++) { printf "%s%s", sep, $i; sep = " " }
+                } END {print ""}' "$f" 2>/dev/null)
+                if [ -n "$val" ]; then
+                    printf '%s\n' "$val"
+                    break
+                fi
+            done < <(network_interfaces_walk /etc/network/interfaces)
+        )
     fi
     # resolvectl выводит глобальные DNS и DNS каждого интерфейса отдельно.
     # Убираем повторы, сохраняя порядок первого появления.
@@ -37,6 +55,16 @@ network_get_dns() {
                 sep = " "
             }
     } END {print ""}'
+}
+
+# Реально ли резолвер получает DNS (а не только конфиг, в котором они записаны).
+network_dns_is_effective() {
+    if [ -L /etc/resolv.conf ] && command_exists resolvectl \
+        && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        resolvectl dns 2>/dev/null | grep -qE '([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F]+:[0-9a-fA-F:]+'
+    else
+        grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null
+    fi
 }
 
 network_list_interfaces() {
@@ -108,6 +136,11 @@ network_show_status() {
     if [ "$gw" = "—" ] && [ "$ip4" != "—" ]; then
         echo "${colors[y]}Шлюз не задан: маршрута по умолчанию нет, внешняя сеть недоступна.${colors[x]}"
         echo "${colors[y]}Задайте его в пункте 4 «Изменить gateway».${colors[x]}"
+    fi
+    if [ "$dns" != "—" ] && ! network_dns_is_effective; then
+        echo "${colors[y]}DNS есть в конфигурации, но /etc/resolv.conf не содержит nameserver —${colors[x]}"
+        echo "${colors[y]}имена не резолвятся. Пункт 5 «Настроить DNS» → 3. Изменить DNS (весь список)${colors[x]}"
+        echo "${colors[y]}применит их (можно оставить текущий список как есть).${colors[x]}"
     fi
 }
 

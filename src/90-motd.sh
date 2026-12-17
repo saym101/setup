@@ -217,7 +217,7 @@ fi
 if [ "$SHOW_SSH_PORT" = "1" ]; then
     SSH_PORT_VAL=$(
         sshd -T 2>/dev/null |
-        awk '$1 == "port" {print $2; exit}'
+        awk 'tolower($1) == "port" {print $2; exit}'
     )
     SSH_PORT_VAL=${SSH_PORT_VAL:-22}
 fi

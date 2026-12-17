@@ -110,6 +110,7 @@ NET_NM_UUID=""
 NET_SELECTED_IFACE=""
 NET_IFACES=()
 NET_REVERT_BACKUP_FILE=""
+NET_REVERT_NETPLAN_DIR=""
 NET_REVERT_TARGET_FILE=""
 NET_REVERT_IFACE=""
 NET_REVERT_NM_CONN=""
@@ -180,6 +181,12 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# apt-get с ожиданием блокировки dpkg: на свежих системах unattended-upgrades
+# или apt-daily могут держать lock, и установка без ожидания падает.
+apt_get() {
+    apt-get -o DPkg::Lock::Timeout=180 "$@"
+}
+
 # Пакет есть в индексе apt (для выбора правильного имени пакета между
 # версиями дистрибутива, где имя меняется). Требует свежего apt-get update.
 apt_pkg_available() {
@@ -192,10 +199,10 @@ install_package() {
         return 0
     fi
     if [ "$APT_UPDATED" -eq 0 ]; then
-        apt-get update
+        apt_get update
         APT_UPDATED=1
     fi
-    apt-get install -y "$pkg"
+    apt_get install -y "$pkg"
 }
 
 require_command() {
@@ -322,7 +329,7 @@ detect_system() {
     SYSTEM_NAME="${PRETTY_NAME:-не определена}"
     SYSTEM_SUPPORTED=0
     case "$ID:$VERSION_ID" in
-        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
+        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04|ubuntu:26.10)
             SYSTEM_SUPPORTED=1 ;;
     esac
 }
@@ -344,7 +351,7 @@ get_ssh_configured_port() {
     local port
     port=$(ssh_socket_listen_port 2>/dev/null)
     if [ -z "$port" ]; then
-        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+        port=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2; exit}')
     fi
     if [ -z "$port" ]; then
         port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$sshconfigfile" 2>/dev/null | awk '{print $2}' | tail -n1)
@@ -440,7 +447,7 @@ software_install_list() {
     local title="$1" list user_input pkg_array
     if [ "$APT_UPDATED" -eq 0 ]; then
         echo "${colors[y]}Обновление списка пакетов apt...${colors[x]}"
-        apt-get update
+        apt_get update
         APT_UPDATED=1
     fi
     list=$(software_normalize_list "$2")
@@ -459,7 +466,7 @@ software_install_list() {
         [[ -n "$user_input" ]] && break
     done
     read -r -a pkg_array <<< "$user_input"
-    if apt-get install -y "${pkg_array[@]}"; then
+    if apt_get install -y "${pkg_array[@]}"; then
         echo "${colors[y]}Установка «$title» завершена.${colors[x]}"
         software_configure_tmux "${pkg_array[@]}"
     else
@@ -504,14 +511,7 @@ setup_locale() {
     echo "${colors[g]}Текущая локаль: LANG=$current_locale${colors[x]}"
     if confirm "${colors[y]}Меняем локаль?${colors[x]}" "n"; then
         local default_locale="ru_RU.UTF-8"
-        if [ "$current_locale" = "$default_locale" ]; then
-            echo "${colors[y]}Текущая локаль уже установлена как '$default_locale'.${colors[x]}"
-            if ! confirm "${colors[y]}Всё равно хотите ввести другую локаль?${colors[x]}" "n"; then
-                echo "${colors[r]}Изменение локали отменено.${colors[x]}"
-                return
-            fi
-        fi
-        read -r -e -i "$default_locale" -p "Введите желаемую локаль (Enter с пустой строкой для отмены): " new_locale
+        read -r -e -i "$default_locale" -p "Введите желаемую локаль (Enter с пустой строкой для отмены): " new_locale || { echo; return 0; }
         if [ -z "$new_locale" ]; then
             echo "${colors[r]}Изменение локали отменено.${colors[x]}"
             return
@@ -533,7 +533,7 @@ setup_locale() {
                 return
             fi
             if ! dpkg -s locales >/dev/null 2>&1; then
-                apt-get update && apt-get install -y locales || { echo "${colors[r]}Не удалось установить пакет locales.${colors[x]}"; return; }
+                apt_get update && apt_get install -y locales || { echo "${colors[r]}Не удалось установить пакет locales.${colors[x]}"; return; }
             fi
             if ! grep -qE "^#?[[:space:]]*${new_locale} " /etc/locale.gen; then
                 echo "${colors[r]}Локаль '$new_locale' отсутствует в /etc/locale.gen.${colors[x]}"
@@ -563,7 +563,7 @@ install_chrony() {
     echo "${colors[g]}Установка Chrony${colors[x]}"
     if command_exists chronyc && [ -f /etc/chrony/chrony.conf ]; then
         echo "${colors[y]}Chrony уже установлен.${colors[x]}"
-    elif apt-get update && apt-get install -y chrony; then
+    elif apt_get update && apt_get install -y chrony; then
         echo "${colors[y]}Chrony успешно установлен (конфиг по умолчанию).${colors[x]}"
     else
         echo "${colors[r]}Ошибка при установке Chrony.${colors[x]}"
@@ -1022,8 +1022,12 @@ ssh_authorize_public_key() {
         fi
     fi
     if ! {
-        cat "$snapshot"
-        printf '\n%s\n' "$public_key"
+        if [ -s "$snapshot" ]; then
+            cat "$snapshot"
+            printf '\n%s\n' "$public_key"
+        else
+            printf '%s\n' "$public_key"
+        fi
     } > "$replacement" || ! ssh_commit_authorized_keys "$snapshot" "$replacement" "$existed"; then
         result=1
     fi
@@ -1201,8 +1205,22 @@ ssh_apply_listener() {
     fi
 }
 
+ssh_tcp_accepts() {
+    local port="$1" attempt
+    for attempt in 1 2 3 4 5; do
+        if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 # В режиме ssh.socket слушатель принадлежит systemd, а не процессу sshd,
 # поэтому проверять имя процесса бессмысленно — проверяем только порт.
+# Дополнительно проверяем реальное TCP-подключение по IPv4 (127.0.0.1):
+# бывало, что сокет слушал только IPv6, ss показывал порт, а IPv4-клиенты
+# получали Connection refused.
 ssh_wait_for_port() {
     local port="$1" socket_active="${2:-0}" attempt
     for ((attempt = 0; attempt < 5; attempt++)); do
@@ -1214,7 +1232,7 @@ ssh_wait_for_port() {
                     if (addr == port) found = 1
                 }
                 END {exit !found}
-            '; then
+            ' && ssh_tcp_accepts "$port"; then
                 return 0
             fi
         elif ss -H -lntp 2>/dev/null | awk -v port="$port" '
@@ -1224,7 +1242,7 @@ ssh_wait_for_port() {
                 if (addr == port && $0 ~ /"sshd(-session)?"/) found = 1
             }
             END {exit !found}
-        '; then
+        ' && ssh_tcp_accepts "$port"; then
             return 0
         fi
         sleep 1
@@ -1293,7 +1311,7 @@ change_ssh_port() {
         return 1
     fi
 
-    effective_ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -nu)
+    effective_ports=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2}' | sort -nu)
     if [ "$effective_ports" != "$new_port" ]; then
         echo "${colors[r]}Итоговые порты sshd: $effective_ports. Проверьте Port в Include-файлах; изменение отменено.${colors[x]}"
         restore_file "$sshconfigfile" "$backup"
@@ -1311,7 +1329,8 @@ change_ssh_port() {
         {
             echo "[Socket]"
             echo "ListenStream="
-            echo "ListenStream=$new_port"
+            echo "ListenStream=0.0.0.0:${new_port}"
+            echo "ListenStream=[::]:${new_port}"
         } > "$socket_dropin" || { restore_file "$sshconfigfile" "$backup"; rm -f "$errfile"; return 1; }
         chmod 644 "$socket_dropin"
         echo "${colors[c]}ssh.socket: ListenStream=$new_port ($socket_dropin)${colors[x]}"
@@ -1382,12 +1401,30 @@ network_get_interface_ipv6() {
 }
 
 network_get_dns() {
-    local dns
+    local dns f
     if command_exists resolvectl; then
         dns=$(resolvectl dns 2>/dev/null | awk -F': ' '{print $2}')
     fi
     if [ -z "$dns" ]; then
         dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null)
+    fi
+    # Если резолвер пуст (/etc/resolv.conf без nameserver — типично для
+    # ifupdown без resolvconf, где dns-nameservers молча игнорируется),
+    # берём DNS из конфигурации ifupdown, чтобы не потерять их при
+    # следующем применении настроек и показать реальные значения.
+    if [ -z "$dns" ]; then
+        dns=$(
+            declare -A NET_IF_SEEN=()
+            while IFS= read -r f; do
+                val=$(awk '$1 == "dns-nameservers" {
+                    for (i = 2; i <= NF; i++) { printf "%s%s", sep, $i; sep = " " }
+                } END {print ""}' "$f" 2>/dev/null)
+                if [ -n "$val" ]; then
+                    printf '%s\n' "$val"
+                    break
+                fi
+            done < <(network_interfaces_walk /etc/network/interfaces)
+        )
     fi
     # resolvectl выводит глобальные DNS и DNS каждого интерфейса отдельно.
     # Убираем повторы, сохраняя порядок первого появления.
@@ -1398,6 +1435,16 @@ network_get_dns() {
                 sep = " "
             }
     } END {print ""}'
+}
+
+# Реально ли резолвер получает DNS (а не только конфиг, в котором они записаны).
+network_dns_is_effective() {
+    if [ -L /etc/resolv.conf ] && command_exists resolvectl \
+        && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        resolvectl dns 2>/dev/null | grep -qE '([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F]+:[0-9a-fA-F:]+'
+    else
+        grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null
+    fi
 }
 
 network_list_interfaces() {
@@ -1469,6 +1516,11 @@ network_show_status() {
     if [ "$gw" = "—" ] && [ "$ip4" != "—" ]; then
         echo "${colors[y]}Шлюз не задан: маршрута по умолчанию нет, внешняя сеть недоступна.${colors[x]}"
         echo "${colors[y]}Задайте его в пункте 4 «Изменить gateway».${colors[x]}"
+    fi
+    if [ "$dns" != "—" ] && ! network_dns_is_effective; then
+        echo "${colors[y]}DNS есть в конфигурации, но /etc/resolv.conf не содержит nameserver —${colors[x]}"
+        echo "${colors[y]}имена не резолвятся. Пункт 5 «Настроить DNS» → 3. Изменить DNS (весь список)${colors[x]}"
+        echo "${colors[y]}применит их (можно оставить текущий список как есть).${colors[x]}"
     fi
 }
 
@@ -1891,6 +1943,79 @@ network_netplan_restore_dir() {
 }
 
 
+# netplan try возвращает 0 и при принятии, и при откате, а при stdin не-терминале
+# (EOF) мгновенно откатывает применённую конфигурацию, оставляя YAML изменённым.
+# Поэтому try запускаем только в интерактивном терминале и судим по выводу
+# ("Configuration accepted"), иначе применяем через netplan apply и проверяем
+# фактическое состояние.
+network_netplan_try_apply() {
+    local out
+    if [ -t 0 ]; then
+        out=$(mktemp)
+        netplan try --timeout 120 2>&1 | tee "$out"
+        if grep -q "Configuration accepted" "$out"; then
+            rm -f "$out"
+            return 0
+        fi
+        rm -f "$out"
+        return 1
+    fi
+    netplan apply
+}
+
+network_netplan_active_matches() {
+    local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5"
+    [ "$mode" = "dhcp" ] && return 0
+    [ "$(network_get_interface_ipv4 "$iface")" = "${ip}/${cidr}" ] || return 1
+    if [ -n "$gw" ] && [ "$(network_get_default_gateway)" != "$gw" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Записать IPv6-оверрайд netplan и применить его с откатом при отклонении.
+network_netplan_ipv6_set() {
+    local iface="$1" mode="$2" ip6="$3" prefix="$4" gw6="$5"
+    local file="/etc/netplan/91-setup-sh-${iface}-ipv6.yaml" old="" rc=0
+    if [ -f "$file" ]; then
+        old=$(mktemp)
+        cp -p "$file" "$old" || old=""
+    fi
+    network_netplan_ipv6_write "$iface" "$mode" "$ip6" "$prefix" "$gw6"
+    if ! netplan generate; then
+        echo "${colors[r]}Ошибка в конфигурации netplan (IPv6).${colors[x]}"
+        rc=1
+    elif [ -t 0 ]; then
+        echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
+        if network_netplan_try_apply; then
+            rc=0
+        else
+            echo "${colors[r]}Изменения IPv6 отклонены или произошёл откат.${colors[x]}"
+            rc=1
+        fi
+    elif network_netplan_try_apply; then
+        rc=0
+    else
+        echo "${colors[r]}Не удалось применить IPv6-конфигурацию (netplan apply).${colors[x]}"
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ] && [ "$mode" = "static" ] && \
+        ! ip -6 -o addr show dev "$iface" 2>/dev/null | grep -qF "${ip6}/"; then
+        echo "${colors[r]}IPv6-адрес ${ip6}/${prefix} не появился на $iface.${colors[x]}"
+        rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        if [ -n "$old" ] && [ -f "$old" ]; then
+            cp -p "$old" "$file"
+        else
+            rm -f "$file"
+        fi
+        netplan apply >/dev/null 2>&1 || true
+    fi
+    [ -n "$old" ] && rm -f "$old"
+    return "$rc"
+}
+
 network_apply_netplan() {
     local iface="$1" mode="$2" ip="$3" cidr="$4" gw="$5" dns="$6"
     local backup_dir file errfile yaml
@@ -1902,6 +2027,7 @@ network_apply_netplan() {
     done
     mkdir -p "$backup_dir"
     cp -p /etc/netplan/*.yaml "$backup_dir/" 2>/dev/null || true
+    NET_REVERT_NETPLAN_DIR="$backup_dir"
     prune_backup_dirs "$BACKUP_DIR" "netplan_*"
     # cloud-init при следующей загрузке перегенерирует 50-cloud-init.yaml и
     # вернёт старую сеть. Отключаем управление сетью cloud-init, если он есть.
@@ -1937,15 +2063,19 @@ network_apply_netplan() {
         return 1
     fi
     echo "${colors[y]}Backup сохранён в: $backup_dir${colors[x]}"
-    echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
-    if netplan try --timeout 120; then
+    if [ -t 0 ]; then
+        echo "${colors[y]}Применяем через 'netplan try' (автоматический откат через 120с, если не подтвердить Enter)...${colors[x]}"
+    else
+        echo "${colors[y]}Применяем через 'netplan apply'...${colors[x]}"
+    fi
+    if network_netplan_try_apply && network_netplan_active_matches "$iface" "$mode" "$ip" "$cidr" "$gw"; then
         echo "${colors[g]}Конфигурация применена и подтверждена.${colors[x]}"
         echo "${colors[c]}Файл: $file; бэкап: $backup_dir${colors[x]}"
         return 0
     else
-        echo "${colors[r]}Изменения отклонены или произошёл откат.${colors[x]}"
+        echo "${colors[r]}Изменения отклонены, откатились или не применились.${colors[x]}"
         network_netplan_restore_dir "$backup_dir"
-        netplan apply
+        netplan apply >/dev/null 2>&1 || true
         return 1
     fi
 }
@@ -2054,6 +2184,35 @@ network_apply_networkd() {
 
 
 # --- /etc/network/interfaces ---
+# Управление IPv6-стазой для ifupdown (Debian 12/13):
+#   mode=static — добавить/заменить iface <iface> inet6 static
+#   mode=none   — удалить нашу(и любые) inet6-стазу (автоконфигурация/link-local
+#                 работают по умолчанию, без стазы)
+network_interfaces_ipv6_write() {
+    local iface="$1" mode="$2" ip6="$3" prefix="$4" gw6="$5"
+    local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+    [ -f "$file" ] || { echo "${colors[r]}Файл $file не найден.${colors[x]}"; return 1; }
+    backup_file "$file" >/dev/null || return 1
+    tmp=$(mktemp)
+    awk -v iface="$iface" '
+        $1 == "iface" && $2 == iface && $3 == "inet6" { skip = 1; next }
+        $1 == "iface" || $1 == "auto" || $1 == "allow-hotplug" || \
+        $1 == "source" || $1 == "source-directory" || $1 == "mapping" { skip = 0 }
+        !skip { print }
+    ' "$file" > "$tmp"
+    if [ "$mode" = "static" ]; then
+        {
+            echo ""
+            echo "iface ${iface} inet6 static"
+            echo "    address ${ip6}/${prefix}"
+            [ -n "$gw6" ] && echo "    gateway ${gw6}"
+        } >> "$tmp"
+    fi
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
+}
+
 network_cidr_to_netmask() {
     local cidr="$1" i mask="" full_octets partial
     full_octets=$((cidr / 8))
@@ -2484,13 +2643,30 @@ network_configure_dns() {
                 local del_dns_ip remaining
                 read -r -p "IP DNS-сервера для удаления: " del_dns_ip || continue
                 [ -n "$del_dns_ip" ] || continue
-                remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | tr '\n' ' ')
+                remaining=$(network_get_dns | tr ' ' '\n' | grep -vx "$del_dns_ip" | xargs)
                 network_dns_apply "$remaining"
                 ;;
             5)
-                if [ -n "$NET_REVERT_BACKUP_FILE" ]; then
+                if [ -n "$NET_REVERT_NETPLAN_DIR" ] && [ -d "$NET_REVERT_NETPLAN_DIR" ]; then
+                    echo "${colors[y]}Резервная копия текущей сессии: $NET_REVERT_NETPLAN_DIR${colors[x]}"
+                    if confirm "Восстановить эту резервную копию?" "n"; then
+                        network_netplan_restore_dir "$NET_REVERT_NETPLAN_DIR"
+                        netplan apply
+                        network_show_after_change "$(network_get_default_interface)"
+                    fi
+                elif [ -n "$NET_REVERT_BACKUP_FILE" ] && [ -f "$NET_REVERT_BACKUP_FILE" ]; then
                     echo "${colors[y]}Резервная копия текущей сессии: $NET_REVERT_BACKUP_FILE${colors[x]}"
-                    confirm "Восстановить эту резервную копию?" "n" && restore_file "$NET_REVERT_TARGET_FILE" "$NET_REVERT_BACKUP_FILE"
+                    if confirm "Восстановить эту резервную копию?" "n"; then
+                        restore_file "$NET_REVERT_TARGET_FILE" "$NET_REVERT_BACKUP_FILE"
+                        case "$NET_BACKEND" in
+                            interfaces)
+                                local riface="${NET_REVERT_IFACE:-$(network_get_default_interface)}"
+                                ifdown "$riface" 2>/dev/null; ifup "$riface"
+                                ;;
+                            networkd) systemctl restart systemd-networkd ;;
+                        esac
+                        network_show_after_change "$(network_get_default_interface)"
+                    fi
                 else
                     echo "${colors[c]}Нет сохранённой резервной копии в этой сессии.${colors[x]}"
                 fi
@@ -2564,6 +2740,9 @@ network_disable_ipv6() {
                 systemctl restart systemd-networkd
             fi
             ;;
+        interfaces)
+            network_interfaces_ipv6_write "$iface" none
+            ;;
     esac
 }
 
@@ -2583,8 +2762,7 @@ network_enable_ipv6() {
             fi
             ;;
         netplan)
-            network_netplan_ipv6_write "$iface" "auto"
-            netplan try --timeout 120
+            network_netplan_ipv6_set "$iface" "auto"
             ;;
         networkd)
             local netfile; netfile=$(network_networkd_edit_file "$iface") || return 1
@@ -2593,6 +2771,11 @@ network_enable_ipv6() {
             sed -i '/^LinkLocalAddressing=\|^IPv6AcceptRA=/d' "$netfile"
             sed -i '/^\[Network\]/a LinkLocalAddressing=yes\nIPv6AcceptRA=true' "$netfile"
             systemctl restart systemd-networkd
+            ;;
+        interfaces)
+            # Убираем статическую inet6-стазу: автонастройка и link-local
+            # включаются ядром автоматически после disable_ipv6=0.
+            network_interfaces_ipv6_write "$iface" none
             ;;
     esac
 }
@@ -2683,11 +2866,21 @@ network_configure_ipv6() {
                     fi
                     ;;
                 netplan)
-                    network_netplan_ipv6_write "$iface" "static" "$new_ip6" "$new_prefix" "$new_gw6"
-                    netplan try --timeout 120
+                    network_netplan_ipv6_set "$iface" "static" "$new_ip6" "$new_prefix" "$new_gw6" || return 1
                     ;;
                 networkd)
                     network_networkd_ipv6_static_write "$iface" "$new_ip6" "$new_prefix" "$new_gw6"
+                    ;;
+                interfaces)
+                    network_interfaces_ipv6_write "$iface" static "$new_ip6" "$new_prefix" "$new_gw6" || return 1
+                    # Применяем сразу, не перезапуская IPv4/SSH: адрес и маршрут
+                    # добавляются в ядро, а при загрузке их поднимет ifupdown.
+                    ip -6 addr replace "${new_ip6}/${new_prefix}" dev "$iface" || \
+                        echo "${colors[r]}Не удалось добавить IPv6-адрес сейчас (после перезагрузки применится конфигурация).${colors[x]}"
+                    if [ -n "$new_gw6" ]; then
+                        ip -6 route replace default via "$new_gw6" dev "$iface" || \
+                            echo "${colors[r]}Не удалось добавить IPv6-маршрут по умолчанию (проверьте шлюз).${colors[x]}"
+                    fi
                     ;;
                 *) echo "${colors[c]}Автоматическая настройка IPv6 для этого backend не реализована. При необходимости используйте 'ip -6 addr add' вручную.${colors[x]}" ;;
             esac
@@ -2731,23 +2924,45 @@ network_route_add() {
     confirm "Добавить маршрут?" "y" || return
     if "${cmd[@]}"; then
         echo "${colors[g]}[OK] Маршрут добавлен.${colors[x]}"
+        echo "${colors[c]}Маршрут действует до перезагрузки (runtime).${colors[x]}"
     else
         echo "${colors[r]}[ERROR] Не удалось добавить маршрут.${colors[x]}"
     fi
 }
 
 network_route_delete() {
-    local num target
-    ip route show | nl -w2 -s') '
-    read -r -p "Номер маршрута для удаления: " num || return
+    local num target line i=1
+    local list=()
+    # Маршруты ядра (подключённая подсеть, proto kernel) не относятся к
+    # добавленным вручную — не показываем их и не даём случайно удалить.
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            *"proto kernel"*) continue ;;
+        esac
+        list+=("$line")
+        printf '%2d) %s\n' "$i" "$line"
+        i=$((i + 1))
+    done < <(ip route show)
+    if [ "${#list[@]}" -eq 0 ]; then
+        echo "${colors[c]}Статических маршрутов для удаления нет (маршруты ядра не показываются).${colors[x]}"
+        return
+    fi
+    read -r -p "Номер маршрута для удаления (Enter — отмена): " num || return
     [ -n "$num" ] || return
-    target=$(ip route show | sed -n "${num}p")
-    if [ -z "$target" ]; then
+    if [[ ! "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 1 ] || [ "$num" -gt "${#list[@]}" ]; then
         echo "${colors[r]}Маршрут не найден.${colors[x]}"
         return
     fi
+    target="${list[$((num - 1))]}"
     echo "Будет удалён: $target"
-    confirm_dangerous "Удалить этот маршрут?" || return
+    case "$target" in
+        default*)
+            echo "${colors[r]}ВНИМАНИЕ: это маршрут по умолчанию — после удаления пропадёт внешняя сеть.${colors[x]}"
+            confirm_dangerous "Удалить маршрут по умолчанию?" || return
+            ;;
+        *) confirm_dangerous "Удалить этот маршрут?" || return ;;
+    esac
     # shellcheck disable=SC2086
     if ip route del $target; then
         echo "${colors[g]}[OK] Маршрут удалён.${colors[x]}"
@@ -2809,11 +3024,45 @@ network_change_mtu() {
                 echo "    ${NET_CONFIG_ID:-$iface}:"
                 echo "      mtu: ${new_mtu}"
             } > "$file"
+            chmod 600 "$file"
             netplan apply
             ;;
         networkmanager)
             local conn; conn=$(network_nm_get_connection "$iface")
             [ -n "$conn" ] && nmcli con mod "$conn" 802-3-ethernet.mtu "$new_mtu"
+            ;;
+        networkd)
+            local nf; nf=$(network_networkd_edit_file "$iface") || return 1
+            if [ -f "$nf" ]; then
+                backup_file "$nf" >/dev/null
+                if grep -q '^\[Link\]' "$nf"; then
+                    if grep -q '^MTUBytes=' "$nf"; then
+                        sed -i "s/^MTUBytes=.*/MTUBytes=$new_mtu/" "$nf"
+                    else
+                        sed -i "/^\[Link\]/a MTUBytes=$new_mtu" "$nf"
+                    fi
+                else
+                    printf '\n[Link]\nMTUBytes=%s\n' "$new_mtu" >> "$nf"
+                fi
+                systemctl restart systemd-networkd
+                echo "${colors[g]}MTU сохранён в $nf${colors[x]}"
+            fi
+            ;;
+        interfaces)
+            local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+            if [ -f "$file" ]; then
+                backup_file "$file" >/dev/null
+                tmp=$(mktemp)
+                awk -v iface="$iface" -v mtu="$new_mtu" '
+                    $1 == "iface" { in_if = ($2 == iface && $3 == "inet") }
+                    $1 == "auto" || $1 == "allow-hotplug" || $1 == "source" || $1 == "source-directory" || $1 == "mapping" { in_if = 0 }
+                    in_if && $1 == "mtu" { next }
+                    { print }
+                    in_if && $1 == "iface" { print "    mtu " mtu }
+                ' "$file" > "$tmp" && cat "$tmp" > "$file"
+                rm -f "$tmp"
+                echo "${colors[g]}MTU сохранён в $file (строка mtu)${colors[x]}"
+            fi
             ;;
         *) echo "${colors[c]}Значение применено только на время работы (runtime). Для постоянства отредактируйте конфигурацию backend вручную.${colors[x]}" ;;
     esac
@@ -2875,6 +3124,7 @@ network_change_mac() {
                 echo "    ${NET_CONFIG_ID:-$iface}:"
                 echo "      macaddress: ${new_mac}"
             } > "$file"
+            chmod 600 "$file"
             netplan apply
             ;;
         networkmanager)
@@ -2893,12 +3143,21 @@ network_change_mac() {
             echo "${colors[y]}Файл $link_file создан. Правило udev применится при следующей загрузке/пересоздании интерфейса.${colors[x]}"
             ;;
         interfaces)
-            if grep -qE "^iface[[:space:]]+${iface}[[:space:]]" "$NET_BACKEND_FILE" 2>/dev/null; then
-                backup_file "$NET_BACKEND_FILE" >/dev/null
-                sed -i -E "/^iface[[:space:]]+${iface}[[:space:]]/a\\    hwaddress ether ${new_mac}" "$NET_BACKEND_FILE"
-                echo "${colors[y]}Добавлена строка 'hwaddress ether' в $NET_BACKEND_FILE.${colors[x]}"
+            local file="${NET_BACKEND_FILE:-/etc/network/interfaces}" tmp
+            if grep -qE "^iface[[:space:]]+${iface}[[:space:]]+inet[[:space:]]" "$file" 2>/dev/null; then
+                backup_file "$file" >/dev/null
+                tmp=$(mktemp)
+                awk -v iface="$iface" -v mac="$new_mac" '
+                    $1 == "iface" { in_if = ($2 == iface && $3 == "inet") }
+                    $1 == "auto" || $1 == "allow-hotplug" || $1 == "source" || $1 == "source-directory" || $1 == "mapping" { in_if = 0 }
+                    in_if && $1 == "hwaddress" { next }
+                    { print }
+                    in_if && $1 == "iface" { print "    hwaddress ether " mac }
+                ' "$file" > "$tmp" && cat "$tmp" > "$file"
+                rm -f "$tmp"
+                echo "${colors[y]}Добавлена строка 'hwaddress ether' в $file.${colors[x]}"
             else
-                echo "${colors[c]}Секция iface для $iface не найдена в $NET_BACKEND_FILE — MAC изменён только на время работы (runtime).${colors[x]}"
+                echo "${colors[c]}Секция iface для $iface не найдена в $file — MAC изменён только на время работы (runtime).${colors[x]}"
             fi
             ;;
         *) echo "${colors[c]}MAC изменён только на время работы (runtime). Для постоянства настройте backend вручную.${colors[x]}" ;;
@@ -3143,6 +3402,10 @@ network_diagnostics_menu() {
                     echo "${colors[g]}[OK] DNS резолвинг работает.${colors[x]}"
                 else
                     echo "${colors[r]}[FAIL] DNS резолвинг не работает.${colors[x]}"
+                    if [ -n "$(network_get_dns)" ] && ! network_dns_is_effective; then
+                        echo "${colors[y]}DNS записаны в конфиге, но не применены к резолверу (/etc/resolv.conf без nameserver).${colors[x]}"
+                        echo "${colors[y]}Откройте «Настроить DNS» → 3. Изменить DNS (весь список) и подтвердите список.${colors[x]}"
+                    fi
                 fi
                 ;;
             6)
@@ -3293,6 +3556,14 @@ ufw_rule_exists() {
     ufw status 2>/dev/null | grep -qiE "$1"
 }
 
+# ufw status при выключенном UFW не показывает правила, поэтому для проверки
+# наличия правила смотрим ещё и сохранённый набор (ufw show added).
+ufw_has_port_rule() {
+    local port="$1" proto="${2:-tcp}"
+    { ufw status 2>/dev/null; ufw show added 2>/dev/null; } |
+        grep -qE "(^|[[:space:]])${port}/${proto}([[:space:]]|$)"
+}
+
 ufw_select_protocol() {
     echo "1. TCP" >&2
     echo "2. UDP" >&2
@@ -3326,7 +3597,7 @@ ufw_install() {
 
 ufw_remove() {
     confirm_dangerous "Полностью удалить пакет UFW?" || return
-    if apt-get remove -y ufw; then
+    if apt_get remove -y ufw; then
         echo "${colors[g]}[OK] UFW удалён.${colors[x]}"
     else
         echo "${colors[r]}[ERROR] Ошибка удаления UFW.${colors[x]}"
@@ -3343,7 +3614,7 @@ ufw_enable() {
         show_ssh_state
         echo
     fi
-    if ! ufw status | grep -qE "^${ssh_port}/tcp"; then
+    if ! ufw_has_port_rule "$ssh_port" tcp; then
         echo "${colors[y]}Для SSH TCP/$ssh_port отсутствует разрешающее правило.${colors[x]}"
         if confirm "Создать его перед включением UFW?" "y"; then
             ufw allow "${ssh_port}/tcp" comment "SSH"
@@ -3352,7 +3623,7 @@ ufw_enable() {
             confirm_dangerous "Всё равно включить UFW?" || return 1
         fi
     fi
-    if [ -n "$ssh_session_port" ] && [ "$ssh_session_port" != "$ssh_port" ] && ! ufw status | grep -qE "^${ssh_session_port}/tcp"; then
+    if [ -n "$ssh_session_port" ] && [ "$ssh_session_port" != "$ssh_port" ] && ! ufw_has_port_rule "$ssh_session_port" tcp; then
         echo "${colors[y]}Текущая SSH-сессия использует TCP/$ssh_session_port, для него нет правила.${colors[x]}"
         confirm "Разрешить также TCP/$ssh_session_port (текущая сессия)?" "y" && ufw allow "${ssh_session_port}/tcp" comment "SSH session"
     fi
@@ -3786,11 +4057,12 @@ ufw_route_rule() {
         fi
     fi
 
+    # UFW требует, чтобы интерфейсы (in on / out on) шли до from/to.
     cmd=(ufw route "$action")
-    [ -n "$src" ] && cmd+=(from "$src")
-    [ -n "$dst" ] && cmd+=(to "$dst")
     [ -n "$iface_in" ] && cmd+=(in on "$iface_in")
     [ -n "$iface_out" ] && cmd+=(out on "$iface_out")
+    [ -n "$src" ] && cmd+=(from "$src")
+    [ -n "$dst" ] && cmd+=(to "$dst")
     [ -n "$port" ] && cmd+=(port "$port")
 
     echo "${colors[y]}Будет выполнено: ${cmd[*]}${colors[x]}"
@@ -4080,6 +4352,8 @@ ufw_rule_builder() {
     cmd=(ufw)
     if [ "$direction" = "route" ]; then
         cmd+=(route "$action")
+        # Для route интерфейс задаётся как входящий (in on) и должен идти до from/to.
+        [ -n "$iface" ] && cmd+=(in on "$iface")
     else
         cmd+=("$action" "$direction")
         [ -n "$iface" ] && cmd+=(on "$iface")
@@ -4355,7 +4629,7 @@ add_new_user() {
             local per_page=36 cols=3 page=0
             local total_pages=$(( (total_users + per_page - 1) / per_page ))
             while true; do
-                clear
+                menu_break
                 echo "${colors[g]}=== Существующие пользователи (страница $((page + 1)) из $total_pages) ===${colors[x]}"
                 echo "---------------------------------"
                 local start=$((page * per_page))
@@ -4403,10 +4677,10 @@ add_new_user() {
             echo "${colors[r]}В системе нет обычных пользователей.${colors[x]}"
         fi
 
-        clear
+        menu_break
         echo "${colors[g]}=== Создание нового пользователя ===${colors[x]}"
         while true; do
-            read -r -p "Введите имя: " new_user
+            read -r -p "Введите имя: " new_user || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
             if [[ "$new_user" =~ ^[a-zA-Z0-9_]+$ ]] && ! id -u "$new_user" >/dev/null 2>&1; then
                 break
             else
@@ -4415,15 +4689,19 @@ add_new_user() {
         done
 
         while true; do
-            read -s -r -p "Введите пароль: " new_user_password; echo
-            read -s -r -p "Повторите пароль: " new_user_password_confirm; echo
+            read -s -r -p "Введите пароль: " new_user_password || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+            echo
+            read -s -r -p "Повторите пароль: " new_user_password_confirm || { echo; echo "${colors[c]}Отменено.${colors[x]}"; return 0; }
+            echo
             [ -n "$new_user_password" ] && [ "$new_user_password" = "$new_user_password_confirm" ] && break
             echo "${colors[r]}Пароли не совпадают или пустые.${colors[x]}"
         done
 
-        useradd -m -s /bin/bash "$new_user"
+        if ! useradd -m -s /bin/bash "$new_user"; then
+            echo "${colors[r]}Не удалось создать пользователя '$new_user'.${colors[x]}"
+            return 1
+        fi
         chpasswd <<< "$new_user:$new_user_password"
-        chage -d 0 "$new_user"
 
         local user_ssh_dir="/home/$new_user/.ssh"
         mkdir -p "$user_ssh_dir"
@@ -4496,7 +4774,8 @@ add_new_user() {
 
         touch "/home/$new_user/.bashrc"
         chown "$new_user:$new_user" "/home/$new_user/.bashrc"
-        echo "${colors[y]}Пользователь '$new_user' настроен и готов к входу по ключу.${colors[x]}"
+        echo "${colors[y]}Пользователь '$new_user' настроен и готов к входу по паролю и ключу.${colors[x]}"
+        echo "${colors[c]}Пароль временный — попросите пользователя сменить его командой passwd после первого входа.${colors[x]}"
     fi
 }
 
@@ -4512,7 +4791,7 @@ setup_fail2ban() {
         echo "${colors[r]}Fail2ban не найден в системе.${colors[x]}"
         if confirm "${colors[y]}Установить fail2ban?${colors[x]}" "n"; then
             echo "${colors[y]}Устанавливаем fail2ban...${colors[x]}"
-            if apt-get update && apt-get install -y fail2ban; then
+            if apt_get update && apt_get install -y fail2ban; then
                 if ! command -v fail2ban-client >/dev/null 2>&1; then
                     echo "${colors[r]}Ошибка: fail2ban не установлен после выполнения команды.${colors[x]}"
                     return 1
@@ -4588,7 +4867,7 @@ setup_fail2ban() {
         local file
         while IFS= read -r file; do
             [ -f "$file" ] || continue
-            case "$(basename "$file")" in defaults*.conf) continue ;; esac
+            case "$(basename "$file")" in defaults*.conf|99-setup-sshd-journal.local) continue ;; esac
             awk '/^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
                 section = $0
                 gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", section)
@@ -4778,12 +5057,15 @@ FAIL2BAN_SSHD_OVERRIDE
                         if command -v angie &>/dev/null; then
                             jail_filter="nginx-http-auth"
                             jail_log="/var/log/angie/error.log"
+                        elif command -v nginx &>/dev/null; then
+                            jail_filter="nginx-http-auth"
+                            jail_log="/var/log/nginx/error.log"
                         elif command -v apache2 &>/dev/null; then
                             jail_filter="apache-auth"
                             jail_log="/var/log/apache2/error.log"
                         else
                             jail_filter=""
-                            jail_log="/var/log/syslog"
+                            jail_log=""
                         fi
                         ;;
                     3) jail_name="postfix"; jail_filter="postfix"; jail_port="25,465,587"; jail_log="/var/log/mail.log" ;;
@@ -4842,7 +5124,12 @@ FAIL2BAN_SSHD_OVERRIDE
                 esac
 
                 if [ -z "$jail_name" ] || [ -z "$jail_filter" ] || [ -z "$jail_port" ]; then
-                    echo "${colors[r]}Не удалось определить имя правила, фильтр или порт.${colors[x]}"
+                    if [ "$port_choice" = "2" ] && [ -z "$jail_filter" ]; then
+                        echo "${colors[r]}Веб-сервер (nginx / apache2 / angie) не найден в системе.${colors[x]}"
+                        echo "${colors[y]}Установите веб-сервер (пункт 11 LAMP/LEMP) и повторите, либо добавьте своё правило вручную.${colors[x]}"
+                    else
+                        echo "${colors[r]}Не удалось определить имя правила, фильтр или порт.${colors[x]}"
+                    fi
                     read -r -p "Нажмите Enter для продолжения..."
                     continue
                 fi
@@ -5095,6 +5382,10 @@ COMMUNIGATE_UNIT
                     if confirm "${colors[r]}Продолжить удаление?${colors[x]}" "n"; then
                         if remove_jail_section "$del_file" "$del_jail"; then
                             echo "${colors[g]}Секция [$del_jail] удалена.${colors[x]}"
+                            if ! grep -qE '^[[:space:]]*\[[^]]+\]' "$del_file" 2>/dev/null; then
+                                rm -f "$del_file"
+                                echo "${colors[c]}Файл $del_file больше не содержит секций и удалён.${colors[x]}"
+                            fi
                             if confirm "${colors[y]}Перезапустить Fail2Ban сейчас?${colors[x]}" "y"; then
                                 if systemctl restart fail2ban && systemctl is-active --quiet fail2ban; then
                                     echo "${colors[g]}Fail2Ban перезапущен.${colors[x]}"
@@ -5249,7 +5540,11 @@ COMMUNIGATE_UNIT
                 fi
                 cg_status="не активен"
                 systemctl is-active --quiet fail2ban-communigate-logwatch.service && cg_status="активен"
-                cg_watcher_enabled=$(systemctl is-enabled fail2ban-communigate-logwatch.service 2>/dev/null || echo "не включён")
+                if cg_watcher_enabled=$(systemctl is-enabled fail2ban-communigate-logwatch.service 2>/dev/null); then
+                    :
+                else
+                    cg_watcher_enabled="не включён"
+                fi
                 echo "Watcher: $cg_status, автозапуск: $cg_watcher_enabled"
                 echo "Скрипт watcher: /usr/local/sbin/fail2ban-communigate-logwatch"
                 echo "Unit: /etc/systemd/system/fail2ban-communigate-logwatch.service"
@@ -5485,7 +5780,7 @@ fi
 if [ "$SHOW_SSH_PORT" = "1" ]; then
     SSH_PORT_VAL=$(
         sshd -T 2>/dev/null |
-        awk '$1 == "port" {print $2; exit}'
+        awk 'tolower($1) == "port" {print $2; exit}'
     )
     SSH_PORT_VAL=${SSH_PORT_VAL:-22}
 fi

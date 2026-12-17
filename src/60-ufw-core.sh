@@ -23,6 +23,14 @@ ufw_rule_exists() {
     ufw status 2>/dev/null | grep -qiE "$1"
 }
 
+# ufw status при выключенном UFW не показывает правила, поэтому для проверки
+# наличия правила смотрим ещё и сохранённый набор (ufw show added).
+ufw_has_port_rule() {
+    local port="$1" proto="${2:-tcp}"
+    { ufw status 2>/dev/null; ufw show added 2>/dev/null; } |
+        grep -qE "(^|[[:space:]])${port}/${proto}([[:space:]]|$)"
+}
+
 ufw_select_protocol() {
     echo "1. TCP" >&2
     echo "2. UDP" >&2
@@ -56,7 +64,7 @@ ufw_install() {
 
 ufw_remove() {
     confirm_dangerous "Полностью удалить пакет UFW?" || return
-    if apt-get remove -y ufw; then
+    if apt_get remove -y ufw; then
         echo "${colors[g]}[OK] UFW удалён.${colors[x]}"
     else
         echo "${colors[r]}[ERROR] Ошибка удаления UFW.${colors[x]}"
@@ -73,7 +81,7 @@ ufw_enable() {
         show_ssh_state
         echo
     fi
-    if ! ufw status | grep -qE "^${ssh_port}/tcp"; then
+    if ! ufw_has_port_rule "$ssh_port" tcp; then
         echo "${colors[y]}Для SSH TCP/$ssh_port отсутствует разрешающее правило.${colors[x]}"
         if confirm "Создать его перед включением UFW?" "y"; then
             ufw allow "${ssh_port}/tcp" comment "SSH"
@@ -82,7 +90,7 @@ ufw_enable() {
             confirm_dangerous "Всё равно включить UFW?" || return 1
         fi
     fi
-    if [ -n "$ssh_session_port" ] && [ "$ssh_session_port" != "$ssh_port" ] && ! ufw status | grep -qE "^${ssh_session_port}/tcp"; then
+    if [ -n "$ssh_session_port" ] && [ "$ssh_session_port" != "$ssh_port" ] && ! ufw_has_port_rule "$ssh_session_port" tcp; then
         echo "${colors[y]}Текущая SSH-сессия использует TCP/$ssh_session_port, для него нет правила.${colors[x]}"
         confirm "Разрешить также TCP/$ssh_session_port (текущая сессия)?" "y" && ufw allow "${ssh_session_port}/tcp" comment "SSH session"
     fi

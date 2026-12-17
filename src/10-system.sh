@@ -10,7 +10,7 @@ detect_system() {
     SYSTEM_NAME="${PRETTY_NAME:-не определена}"
     SYSTEM_SUPPORTED=0
     case "$ID:$VERSION_ID" in
-        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04)
+        debian:12|debian:13|ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:25.04|ubuntu:25.10|ubuntu:26.04|ubuntu:26.10)
             SYSTEM_SUPPORTED=1 ;;
     esac
 }
@@ -32,7 +32,7 @@ get_ssh_configured_port() {
     local port
     port=$(ssh_socket_listen_port 2>/dev/null)
     if [ -z "$port" ]; then
-        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+        port=$(sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2; exit}')
     fi
     if [ -z "$port" ]; then
         port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$sshconfigfile" 2>/dev/null | awk '{print $2}' | tail -n1)
